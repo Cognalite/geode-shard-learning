@@ -1,7 +1,7 @@
 import type { ChatViewMessage, LifecycleChat, PublicChat } from '@geode/shard-sdk/server';
 export const scopeOf = (chat: {id?: string;projectId?: unknown}) => typeof chat.projectId==='string' && chat.projectId ? `project:${chat.projectId}` : 'global';
 export const scopesOf = (scope: string) => scope === 'global' ? ['global'] : ['global', scope];
-export const excluded = (chat: {hidden?:boolean;checkChat?:unknown}) => !!(chat.hidden || chat.checkChat);
+export const excluded = (chat: {id?:string;hidden?:boolean;checkChat?:unknown}) => !!(chat.hidden || chat.checkChat);
 export function onlyPleasantries(messages: ChatViewMessage[]): boolean {
   const users = messages.filter(message => message.role === 'user');
   return users.length > 0 && !messages.some(message => message.calls?.length || message.results?.length)
