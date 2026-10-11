@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 /** One broad owner journey exercises the real UI, routes, storage and Settings drafts. */
 test('Learning page edits, forgets and restores entries and saves independent settings at responsive sizes', async () => {
@@ -23,6 +24,16 @@ test('Learning page edits, forgets and restores entries and saves independent se
     await page.locator('.learning-node').filter({ hasText: 'Owner memory' }).first().click();
     const detail = page.locator('.learning-detail');
     await detail.getByRole('button', { name: 'Edit', exact: true }).click();
+    await detail.getByLabel('Content', { exact: true }).fill('Stale local draft');
+    const before = await (await fixture.route('learning', '/state')).json();
+    const memory = before.entries.find((entry: { title: string }) => entry.title === 'Owner memory');
+    await post('/mutate', { operation: 'update', scope: 'global', id: memory.id, expectedRevision: memory.revision, content: 'Concurrent owner edit' });
+    await detail.getByRole('button', { name: 'Save', exact: true }).click();
+    await detail.getByRole('alert').first().waitFor();
+    expect(await detail.getByLabel('Content', { exact: true }).inputValue()).toBe('Stale local draft');
+    await detail.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await detail.getByText('Concurrent owner edit', { exact: true }).waitFor();
+    await detail.getByRole('button', { name: 'Edit', exact: true }).click();
     await detail.getByLabel('Content', { exact: true }).fill('Edited owner memory');
     await detail.getByRole('button', { name: 'Save', exact: true }).click();
     await detail.getByText('Edited owner memory', { exact: true }).waitFor();
@@ -35,6 +46,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
       expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
       const save = page.getByRole('button', { name: 'Save memory', exact: true });
       expect(await save.isVisible()).toBe(true);
+      await page.screenshot({ path: join(tmpdir(), `learning-page-${width}.png`), animations: 'disabled' });
       const body = page.locator('.learning-page-body');
       expect(await body.evaluate((element: HTMLElement) => element.scrollHeight >= element.clientHeight)).toBe(true);
     }
@@ -48,7 +60,12 @@ test('Learning page edits, forgets and restores entries and saves independent se
     expect(await dialog.getByRole('switch', { name: 'Personalization', exact: true }).isChecked()).toBe(true);
     await improvement.check();
     await dialog.getByTestId('settings-save').click();
-    await page.waitForFunction(() => !document.querySelector('.settings-modal')?.matches('[open]'));
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const stored = await (await fixture.route('learning', '/state')).json();
+      if (stored.settings.selfImprovement.enabled) break;
+      await Bun.sleep(50);
+    }
     const state = await (await fixture.route('learning', '/state')).json();
     expect(state.settings.selfImprovement.enabled).toBe(true);
     expect(state.settings.personalization.enabled).toBe(true);

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { LearningStore, type Draft, type Entry, type Source } from '../src/storage';
+import { LearningStore, type Draft, type Source } from '../src/storage';
 
 const opened: { store: LearningStore; directory: string }[] = [];
 const initial = Date.UTC(2026, 9, 12);

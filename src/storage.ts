@@ -322,7 +322,7 @@ export class LearningStore {
   }
 
   #mutate(scope: string, input: MutationInput, source: Source | undefined, automatic: boolean): MutationResult {
-    let current = input.id ? this.#entry(input.id) : undefined;
+    const current = input.id ? this.#entry(input.id) : undefined;
     if (current && current.scope !== scope) throw new LearningError('Knowledge entry belongs to another project', 403, 'knowledge_scope_violation');
     if (input.operation !== 'create' && !current) throw new LearningError('Knowledge entry not found', 404, 'knowledge_not_found');
     if (current && current.revision !== input.expectedRevision) throw new LearningError('Knowledge changed. Review the latest entry before saving.', 409, 'knowledge_revision_conflict');
@@ -455,7 +455,7 @@ export class LearningStore {
 
   #touch(entry: Entry): void {
     entry.lastUsedAt = this.#now();
-    this.db.query('UPDATE entries SET data=? WHERE id=?').run(JSON.stringify(entry), entry.id);
+    this.db.query("UPDATE entries SET data=json_set(data,'$.lastUsedAt',?) WHERE id=? AND state IN ('active','faded')").run(entry.lastUsedAt, entry.id);
   }
 
   #score(value: string, queryTerms: string[]): number {

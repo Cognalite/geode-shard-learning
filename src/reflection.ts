@@ -41,6 +41,8 @@ export class Reflection {
   start() { this.kick(); }
   async capture(event:Boundary, signal:AbortSignal) {
     if(excluded(event.chat) || this.context.check) return;
+    const capturedSettings=this.store.settings();
+    if(!capturedSettings.selfImprovement.enabled&&!capturedSettings.personalization.enabled)return;
     if(event.type==='run.outcome' && !event.run.modelTurns) return;
     const scope=scopeOf(event.chat), from=event.type==='run.outcome'?event.run.firstUserSeq??0:0;
     const page=await transcript(this.context,event.chat.id,signal,from);
@@ -64,7 +66,7 @@ export class Reflection {
       bounded.unshift(JSON.parse(encoded)); remaining-=encoded.length;
     }
     for(const feature of ['selfImprovement','personalization'] as const) {
-      const settings=this.store.settings()[feature]; if(!settings.enabled) continue;
+      const settings=capturedSettings[feature]; if(!settings.enabled) continue;
       const id=`${event.runId}:${event.type==='compaction.committed'?event.through:'outcome'}:${feature}`;
       if(this.store.db.query('SELECT 1 FROM reflection_jobs WHERE id=?').get(id)) continue;
       const job:Job={id,feature,scope,chatId:event.chat.id,rootChatId:event.chat.worker?.rootChatId??event.chat.id,historyEpoch:page.chat.historyEpoch,
@@ -128,6 +130,7 @@ export class Reflection {
           const input=action.input as MutationInput;
           if(!input || !['create','update'].includes(input.operation)) throw new Error('Automatic changes only create or update');
           const kind=input.id?this.store.get(input.id,job.scope)?.kind??input.kind:input.kind;
+          if(input.kind && (job.feature==='personalization'?input.kind!=='profile':!['memory','lesson'].includes(input.kind)))throw new Error('This learning feature does not own that kind');
           if(job.feature==='personalization'?kind!=='profile':!['memory','lesson'].includes(kind??'')) throw new Error('This learning feature does not own that kind');
           if(/\b(?:progress|status) (?:report|update|so far)\b|\bwaiting for the owner\b|\bnot yet kept\b/i.test(input.content??'')) throw new Error('Task progress is not durable knowledge');
           if(kind==='lesson' && /\b(?:geode|shards?|module_[a-z_]+|call_tool)\b/i.test(`${input.title} ${input.content}`)) {
@@ -137,7 +140,7 @@ export class Reflection {
             if(result.status==='applied') { job.applied++; if(Array.isArray(action.supersedes)&&result.entry) this.store.retire(job.scope,action.supersedes.filter((id:unknown)=>typeof id==='string'&&id!==result.entry!.id),result.entry.kind,job.source); }
           }
         } else if(action.type==='docs-gap' && job.feature==='selfImprovement') {
-          await this.context.services.call('docs-gaps','report',{chatId:job.chatId,...action.input},this.lifetime.signal);
+          await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:action.input?.title,content:action.input?.content},this.lifetime.signal);
         } else if(action.type==='skill' && job.feature==='selfImprovement') {
           if(!job.source.successfulTools || !['completed','checkpoint'].includes(job.outcome)) throw new Error('Skills require successful source-run tools and a successful outcome');
           const repeats=new Set(Array.isArray(action.repeatedIn)?action.repeatedIn:[]);

@@ -45,7 +45,7 @@ export default function LearningSettings({ active = true }: { active?: boolean }
       </SettingRow>
       {selected && selected.model.efforts.length > 0 && <SettingRow title={`${title} reasoning effort`} labelFor={`learning-${key}-effort`}><select id={`learning-${key}-effort`} value={value.selection?.effort || ''} disabled={saving || !active} onChange={event => update({ selection: { ...value.selection!, effort: event.target.value || undefined } })}>
         <option value="">Use the task’s effort</option>
-        {value.selection?.effort && !selected.model.efforts.includes(value.selection.effort) && <option disabled>{value.selection.effort} · unavailable</option>}
+        {value.selection?.effort && !selected.model.efforts.includes(value.selection.effort) && <option value={value.selection.effort} disabled>{value.selection.effort} · unavailable</option>}
         {selected.model.efforts.map(effort => <option key={effort}>{effort}</option>)}
       </select></SettingRow>}
     </div>;

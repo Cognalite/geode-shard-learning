@@ -78,10 +78,11 @@ function resourcePath(value: string): string {
     || /\.(?:pem|key|p12|pfx|keystore)$/i.test(part))) throw new Error('Credential files cannot be learned');
   return value;
 }
-function walk(directory: string, visit: (path: string, directory: boolean) => void): void {
+function walk(directory: string, visit: (path: string, directory: boolean) => void, boundary = directory): void {
   const info = lstatSync(directory);
   if (info.isSymbolicLink() || !info.isDirectory() && !info.isFile()) throw new Error('Skill packages cannot contain links or special files');
-  if (info.isDirectory()) for (const name of readdirSync(directory)) walk(join(directory, name), visit);
+  if (directory !== boundary) resourcePath(directory.slice(boundary.length + 1).replaceAll('\\', '/'));
+  if (info.isDirectory()) for (const name of readdirSync(directory)) walk(join(directory, name), visit, boundary);
   visit(directory, info.isDirectory());
 }
 function syncPath(path: string, directory: boolean): void {
@@ -199,8 +200,7 @@ export class LearnedSkills {
       if (readFileSync(join(imported.directory, 'SKILL.md'), 'utf8') !== imported.skillMd) throw new Error('Imported skill instructions changed after inspection');
       if (input.inspectedSkillMd !== redactSkillText(imported.skillMd)) throw new Error('Imported edits require complete redacted inspected instructions');
     };
-    assertImported();
-    const guard = () => { input.signal?.throwIfAborted(); assertImported(); input.beforeCommit(); };
+    const guard = () => { input.signal?.throwIfAborted(); input.beforeCommit(); };
     const entries = this.read();
     const existing = input.sourceId && !imported ? this.find(input.sourceId, entries) : undefined;
     if (input.operation === 'edit' && !existing && !imported || input.operation === 'create' && existing) throw new Error('Invalid skill operation');
@@ -220,6 +220,7 @@ export class LearnedSkills {
     const previous = target ?? entries[key];
     const attribution = localized || imported ? { localizedFrom: input.sourceId! } : {};
     if (previous?.actionId === actionId) { guard(); return { operation: previous.operation!, sourceId: sourceId(key), skill: this.item(previous), ...attribution }; }
+    assertImported();
     if (!target && previous) throw new Error('A skill with this name already exists');
     if (existing || imported) {
       const current = existing ? readFileSync(join(this.directory(existing), 'SKILL.md'), 'utf8') : redactSkillText(imported!.skillMd);
@@ -257,7 +258,11 @@ export class LearnedSkills {
       syncPath(join(this.root, 'snapshots'), true);
       const entry: RecordEntry = { key, name: parsed.name, scope, snapshot, writtenMd: skillMd, actionId, operation: target ? 'edited' : 'created',
         backup: { id: actionId, existed: !!target, ...(target?.writtenMd ? { previousWrittenMd: target.writtenMd } : {}) } };
-      this.commit({ ...entries, [key]: entry }, guard);
+      this.commit({ ...entries, [key]: entry }, () => {
+        guard();
+        assertImported();
+        if (existing && readFileSync(join(this.directory(existing), 'SKILL.md'), 'utf8') !== input.inspectedSkillMd) throw new Error('Skill instructions changed before commit');
+      });
       return { operation: entry.operation!, sourceId: sourceId(key), skill: this.item(entry), ...attribution };
     } catch (error) {
       if (!Object.values(this.read()).some(entry => entry.snapshot === snapshot)) rmSync(staging, { recursive: true, force: true });

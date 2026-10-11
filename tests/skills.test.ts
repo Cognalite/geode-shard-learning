@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { LearnedSkills, type LearnSkillInput } from '../src/skills';
+import { LearnedSkills, redactSkillText, type LearnSkillInput } from '../src/skills';
 
 const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
@@ -131,6 +131,38 @@ describe('Shard-owned learned skills', () => {
     expect(skills.mutate({ mutation: { operation: 'revert', sourceId: project.sourceId, backupId: 'localize-a' } })).toEqual({ operation: 'reverted', deleted: true });
     expect(skills.list()).toHaveLength(1);
     expect(skills.list()[0]!.key).toBe(global.skill.key);
+  });
+
+  test('trusted imported edits create reversible copies with full resources and redacted text', () => {
+    const { home, skills } = setup();
+    const directory = join(home, 'owner-skills/repeatable-procedure');
+    mkdirSync(join(directory, 'scripts'), { recursive: true });
+    mkdirSync(join(directory, 'empty'));
+    const original = '---\nname: repeatable-procedure\ndescription: Owner procedure\nlicense: MIT\n---\n\nComplete owner instructions.\n';
+    writeFileSync(join(directory, 'SKILL.md'), original);
+    writeFileSync(join(directory, 'scripts/check.sh'), '#!/bin/sh\npassword=hunter2\n', { mode: 0o755 });
+    writeFileSync(join(directory, 'image.bin'), new Uint8Array([0, 255, 42]));
+    const input = draft({ operation: 'edit', sourceId: 'global:global:repeatable-procedure', scope: { kind: 'project', projectId: 'project-a' },
+      inspectedSkillMd: redactSkillText(original), importFrom: { directory, skillMd: original, scope: { kind: 'global' } },
+      skillMd: original.replace('Complete owner instructions.', 'Improved complete instructions.') });
+    const created = skills.learn(input, 'import-a');
+    expect(created.operation).toBe('created');
+    expect(created.localizedFrom).toBe(input.sourceId);
+    expect(readFileSync(join(directory, 'SKILL.md'), 'utf8')).toBe(original);
+    expect(readFileSync(join(directory, 'scripts/check.sh'), 'utf8')).toContain('hunter2');
+    expect(readFileSync(join(created.skill.directory, 'scripts/check.sh'), 'utf8')).not.toContain('hunter2');
+    expect(statSync(join(created.skill.directory, 'scripts/check.sh')).mode & 0o777).toBe(0o755);
+    expect(readdirSync(join(created.skill.directory, 'empty'))).toEqual([]);
+    expect(readFileSync(join(created.skill.directory, 'image.bin'))).toEqual(Buffer.from([0, 255, 42]));
+    expect(() => skills.learn({ ...input, importFrom: { ...input.importFrom!, scope: { kind: 'project', projectId: 'other' } } }, 'scope-b')).toThrow('scope or tier');
+    writeFileSync(join(directory, 'SKILL.md'), original + '\nLater owner edit.');
+    expect(() => skills.learn(input, 'stale-b')).toThrow('changed after inspection');
+    expect(skills.learn(input, 'import-a')).toEqual(created);
+    expect(skills.mutate({ mutation: { operation: 'revert', sourceId: created.sourceId, backupId: 'import-a' } })).toEqual({ operation: 'reverted', deleted: true });
+    expect(existsSync(directory)).toBe(true);
+    writeFileSync(join(directory, 'SKILL.md'), original);
+    expect(() => skills.learn({ ...input, beforeCommit: () => writeFileSync(join(directory, 'SKILL.md'), original + '\nChanged before commit.') }, 'racing-import')).toThrow('changed after inspection');
+    expect(skills.list()).toEqual([]);
   });
 
   test('credential text is redacted and unsafe resource names never commit', () => {

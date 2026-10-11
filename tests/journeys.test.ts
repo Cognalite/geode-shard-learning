@@ -117,7 +117,8 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     await geode.chats.wait(profileChat);
     state = await reflected(geode, profileChat, 1);
     expect(state.jobs.find(job => job.chatId === profileChat)!.feature).toBe('personalization');
-    expect(state.entries.some(entry => entry.kind === 'profile' && entry.content === 'I prefer concise answers.')).toBe(true);
+    expect(state.jobs.find(job => job.chatId === profileChat)!.skipped).toEqual(['This learning feature does not own that kind']);
+    expect(state.entries.filter(entry => entry.kind === 'profile')).toEqual([expect.objectContaining({ content: 'I prefer concise answers.' })]);
     expect(state.entries.some(entry => entry.title === 'Disabled feature')).toBe(false);
 
     const pleasantry = await geode.chats.create('Thanks');
@@ -131,10 +132,11 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     const release = join(geode.home, 'release-learning-skill');
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
     const command = `${quote(process.execPath)} -e ${quote(`while (!await Bun.file(${JSON.stringify(release)}).exists()) await Bun.sleep(25); console.log("Procedure check succeeded");`)}`;
-    await geode.model.script([{ id: 'procedure-check', name: 'shell', arguments: { command, waitMs: 30_000 } }], 'Waiting for procedure check.');
+    const firstCommand = `${quote(process.execPath)} -e ${quote('console.log("Procedure check succeeded");')}`;
+    await geode.model.script([{ id: 'procedure-check-first', name: 'shell', arguments: { command: firstCommand, waitMs: 30_000 } }], [{ id: 'procedure-check', name: 'shell', arguments: { command, waitMs: 30_000 } }], 'Waiting for procedure check.');
     await geode.chats.send(skillChat, 'Demonstrate the same reusable procedure twice and check its result.');
     const view = await until(() => geode.owner.json<View>(`/api/chats/${skillChat}`), view => view.messages.some(message => message.calls?.some(call => call.id === 'procedure-check')));
-    const references = [view.messages.find(message => message.role === 'user')!.id, view.messages.find(message => message.calls?.some(call => call.id === 'procedure-check'))!.id];
+    const references = ['procedure-check-first', 'procedure-check'].map(id => view.messages.find(message => message.calls?.some(call => call.id === id))!.id);
     await geode.model.script('Procedure check succeeded.', JSON.stringify({ actions: [{ type: 'skill', tier: 'global', repeatedIn: references, input: { operation: 'create', skillMd: '---\nname: verify-procedure\ndescription: Verify a repeated procedure before relying on it.\n---\n\nRun the established procedure check and inspect its successful result.\n' } }] }));
     writeFileSync(release, 'continue');
     const completed = await geode.chats.wait(skillChat);

@@ -104,6 +104,7 @@ export function learning(context:ShardContext):ShardDefinition {
     tools:Object.fromEntries(['memory_search','memory_manage','recall_history'].map(name=>[name,tool])),
     skills:{list:()=>skills.list(),mutate:(input,signal)=>skills.mutate(input,signal)},
     async context(input,signal) {
+      if(excluded(input.chat))return [];
       const page=await context.chats.get(input.chat.id,{limit:200},signal); if(excluded(page.chat))return [];
       const current=page.messages.filter(message=>message.role==='user'&&message.seq<=(input.run.consumedSeq??Infinity)).at(-1);
       const scope=scopeOf(page.chat), query=current?.text??'';
