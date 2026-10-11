@@ -10,7 +10,7 @@ const { startGeode } = await import(pathToFileURL(join(process.env.GEODE_CHECKOU
 const repo = resolve(import.meta.dir, '..');
 interface Job { chatId: string; feature: string; status: string; applied: number; skipped: string[]; error?: string; source: { runId: string; messageIds: string[]; from: number; through: number; successfulTools?: boolean } }
 interface State { entries: Entry[]; jobs: Job[]; settings: LearningSettings; skills: { sourceId: string; backupId?: string }[] }
-interface View { messages: { id: string; role: string; status: string; calls?: { id: string }[]; results?: { callId: string; text: string; error?: boolean }[] }[] }
+interface View { chat: { run?: { id: string; status: string } }; messages: { id: string; seq: number; text: string; role: string; status: string; calls?: { id: string }[]; results?: { callId: string; text: string; error?: boolean }[] }[] }
 
 async function route<T>(geode: GeodeFixture, path: string, body?: unknown): Promise<T> {
   const response = await geode.route('learning', path, body === undefined ? undefined : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -23,13 +23,13 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): P
   do { value = await read(); if (ready(value)) return value; await Bun.sleep(50); } while (Date.now() < deadline);
   throw new Error(`Journey did not settle: ${JSON.stringify(value!)}`);
 }
-async function reflected(geode: GeodeFixture, chatId: string): Promise<State> {
-  const { chat: { run } } = await geode.owner.json<{ chat: { run: { id: string } } }>(`/api/chats/${chatId}`);
+async function reflected(geode: GeodeFixture, chatId: string, runId?: string): Promise<State> {
+  runId ??= (await geode.owner.json<View>(`/api/chats/${chatId}`)).chat.run!.id;
   const state = await until(() => route<State>(geode, '/state'), state => {
-    const jobs = state.jobs.filter(job => job.source.runId === run.id);
+    const jobs = state.jobs.filter(job => job.source.runId === runId);
     return jobs.length > 0 && jobs.every(job => ['completed', 'failed'].includes(job.status));
   });
-  expect(state.jobs.filter(job => job.source.runId === run.id).map(job => ({ status: job.status, error: job.error }))).toEqual([{ status: 'completed', error: undefined }]);
+  expect(state.jobs.filter(job => job.source.runId === runId).map(job => ({ status: job.status, error: job.error }))).toEqual([{ status: 'completed', error: undefined }]);
   return state;
 }
 function foreground(requests: TestModelRequest[]) { return requests.filter(request => !request.system.includes('You reflect on a completed work segment')); }
@@ -112,11 +112,20 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
 
     await route(geode, '/settings', { selfImprovement: true });
     await geode.model.script('Updated.', JSON.stringify({ actions: [{ type: 'memory', input: { operation: 'update', id: memory.id, expectedRevision: 3, kind: 'memory', title: 'Bicycle storage', content: 'My bicycle is now stored at Cedar Wharf every winter.', confidence: 'verified' } }] }));
-    await geode.chats.send(chat, 'From now on, my bicycle is stored at Cedar Wharf every winter.');
+    const previousRun = (await geode.owner.json<View>(`/api/chats/${chat}`)).chat.run!.id;
+    const freshText = 'From now on, my bicycle is stored at Cedar Wharf every winter.';
+    await geode.chats.send(chat, freshText);
+    const admitted = await until(() => geode.owner.json<View>(`/api/chats/${chat}`), view => !!view.chat.run && view.chat.run.id !== previousRun);
+    const freshRun = admitted.chat.run!.id;
+    const freshUser = admitted.messages.findLast(message => message.role === 'user' && message.text === freshText)!;
     await geode.chats.wait(chat);
-    state = await reflected(geode, chat);
+    state = await reflected(geode, chat, freshRun);
+    const freshJob = state.jobs.find(job => job.source.runId === freshRun)!;
+    if (freshJob.applied !== 1 || freshJob.skipped.length) throw new Error(`Fresh evidence was not applied: ${JSON.stringify({ freshRun, freshUser, entries: state.entries, jobs: state.jobs, requests: (await geode.model.requests()).map(request => ({ reflection: request.system.includes('You reflect on a completed work segment'), messages: request.messages.map(message => ({ role: message.role, text: message.text.slice(-4_000) })) })) })}`);
+    expect(freshJob.source.messageIds).toContain(freshUser.id);
+    expect(freshJob.source.from).toBe(freshUser.seq);
     expect(state.entries.find(entry => entry.id === memory.id)).toMatchObject({ revision: 4, content: 'My bicycle is now stored at Cedar Wharf every winter.' });
-    expect(state.jobs.filter(job => job.chatId === chat)[1]!.source.from).toBeGreaterThan(state.jobs[0]!.source.through);
+    expect(freshJob.source.from).toBeGreaterThan(memory.sources[0]!.through);
 
     const projectFolder = join(geode.home, 'bicycle-project');
     mkdirSync(projectFolder);

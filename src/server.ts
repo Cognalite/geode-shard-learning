@@ -32,6 +32,8 @@ export function learning(context:ShardContext):ShardDefinition {
   });
   async function state(scope:unknown,signal?:AbortSignal) {
     const selected=await allowedScope(scope,signal), entries=store.list(selected,true), events=store.events(selected);
+    // Freeze related local records before source metadata awaits allow reflection writes.
+    const settings=store.settings(), savedSkills=skillSummaries(), savedJobs=reflection.jobs(), allEntries=store.list(undefined,true), revisions=entries.flatMap(entry=>store.revisions(entry.id,selected));
     const sources=new Map<string, {available:boolean;chatTitle?:string}>();
     for(const source of [...entries.flatMap(entry=>entry.sources),...events.flatMap(event=>event.source?[event.source]:[])]) {
       if(sources.has(source.chatId))continue;
@@ -40,9 +42,9 @@ export function learning(context:ShardContext):ShardDefinition {
     }
     const projectSource=(source:Source)=>({...source,...sources.get(source.chatId)});
     const scopes=new Map<string,{scope:string;name:string}>([['global',{scope:'global',name:'Global'}]]);
-    for(const entry of store.list(undefined,true))scopes.set(entry.scope,{scope:entry.scope,name:entry.scope==='global'?'Global':entry.scope});
+    for(const entry of allEntries)scopes.set(entry.scope,{scope:entry.scope,name:entry.scope==='global'?'Global':entry.scope});
     for(const chat of await context.chats.list(signal))if(chat.projectId)scopes.set(scopeOf(chat),{scope:scopeOf(chat),name:String(chat.projectFolder??chat.folder)});
-    return {entries:entries.map(entry=>({...entry,sources:entry.sources.map(projectSource)})),revisions:entries.flatMap(entry=>store.revisions(entry.id,selected)),events:events.map(event=>({...event,...(event.source?{source:projectSource(event.source)}:{})})),settings:store.settings(),skills:skillSummaries().filter(skill=>skill.scope?.kind==='project'?`project:${skill.scope.projectId}`===selected:skill.scope?.kind==='chat'?false:selected==='global'),scopes:[...scopes.values()],jobs:reflection.jobs().map(({messages,actions,inspectedSkills,...job})=>job)};
+    return {entries:entries.map(entry=>({...entry,sources:entry.sources.map(projectSource)})),revisions,events:events.map(event=>({...event,...(event.source?{source:projectSource(event.source)}:{})})),settings,skills:savedSkills.filter(skill=>skill.scope?.kind==='project'?`project:${skill.scope.projectId}`===selected:skill.scope?.kind==='chat'?false:selected==='global'),scopes:[...scopes.values()],jobs:savedJobs.map(({messages,actions,inspectedSkills,...job})=>job)};
   }
   async function mutate(scope:string,input:MutationInput,source?:Source,automatic=false,signal?:AbortSignal) {
     if(input.operation==='forget')await observeAll(signal);
