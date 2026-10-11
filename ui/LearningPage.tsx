@@ -38,7 +38,7 @@ function LearningContent() {
   const skill = selection?.kind === 'skill' ? state?.skills.find(skill => skill.sourceId === selection.id) : undefined;
   const save = async (input: MutationInput) => { await readResponse(await mutation(jsonPost({ ...input, scope }))); await load(); };
   const select = (selection: Selection) => { setSelection(selection); setCreating(false); };
-  return <div className="learning-page-body">
+  return <div className="learning-page-body page-main">
     <div className="learning-page-heading"><PageHead id="learning-page-title" title="Learning" lead="What Geode remembers, learns and carries into the next task." action={<button type="button" className="page-primary" onClick={() => { setCreating(true); setSelection(undefined); }} disabled={!state}>Save memory</button>} />
       <label className="learning-scope">Scope<select value={scope} onChange={event => setScope(event.target.value)}>{scopes.map(option => <option key={option.scope} value={option.scope}>{option.name}{option.available === false ? ' · unavailable' : ''}</option>)}</select></label>
     </div>

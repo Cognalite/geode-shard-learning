@@ -1,4 +1,4 @@
-import { defineShard, routeJson, type ShardContext, type ShardDefinition, type ToolInput, type ChatViewMessage } from '@geode/shard-sdk/server';
+import { routeJson, type ShardContext, type ShardDefinition, type ToolInput, type ChatViewMessage } from '@geode/shard-sdk/server';
 import { LearningStore } from './storage';
 import { LearnedSkills } from './skills';
 import { Reflection, transcript } from './reflection';
@@ -52,10 +52,11 @@ export function learning(context:ShardContext):ShardDefinition {
   async function tool(input:ToolInput,signal:AbortSignal) {
     const args=object(input.args), page=await transcript(context,input.chat.id,signal), scope=scopeOf(page.chat);
     if(excluded(page.chat))return {text:'Learning is unavailable in hidden helper and check conversations.',error:true};
-    const current=page.messages.filter(message=>message.role==='user').at(-1);
-    const through=page.messages.at(-1)?.seq??0;store.observe(scope,input.chat.id,through);
-    const source:Source={chatId:input.chat.id,sourceTarget:sourceTarget(page.chat),chatTitle:page.chat.title,messageIds:page.messages.filter(message=>message.seq>=(current?.seq??through)).map(message=>message.id),from:current?.seq??through,through,capturedAt:Date.now(),
-      trust:page.chat.createdByModule||page.chat.shardRequest||page.messages.some(message=>message.seq>=(current?.seq??through)&&message.results?.length)?'untrusted':undefined};
+    const history=page.messages.filter(message=>message.status==='complete');
+    const current=history.filter(message=>message.role==='user').at(-1);
+    const through=history.at(-1)?.seq??0;store.observe(scope,input.chat.id,through);
+    const source:Source={chatId:input.chat.id,sourceTarget:sourceTarget(page.chat),chatTitle:page.chat.title,messageIds:history.filter(message=>message.seq>=(current?.seq??through)).map(message=>message.id),from:current?.seq??through,through,capturedAt:Date.now(),
+      trust:page.chat.createdByModule||page.chat.shardRequest||history.some(message=>message.seq>=(current?.seq??through)&&message.results?.length)?'untrusted':undefined};
     let value:unknown;
     if(input.name==='memory_manage') {
       if(Object.keys(args).some(key=>!['input','scope','intent','evidenceMessageIds'].includes(key)))throw new Error('Put operation, id, expectedRevision and changed fields inside input');
@@ -138,4 +139,3 @@ export function learning(context:ShardContext):ShardDefinition {
   };
 }
 function jsonError(error:unknown) {return Response.json({error:redact(error instanceof Error?error.message:String(error))},{status:(error as {status?:number}).status??400});}
-defineShard(learning);

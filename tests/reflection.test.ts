@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ChatViewMessage, LifecycleEvent, ModelGenerateOptions, ModelReply, PublicChat, ShardContext } from '@geode/shard-sdk/server';
@@ -38,14 +38,15 @@ function fixture(initialActions: Action[] = []) {
   store.setSettings({ personalization: false });
   const chat: PublicChat = { id: 'chat-a', title: 'Fixture work', folder: directory, hidden: false, internal: false, background: false, revision: 1, historyEpoch: 1, createdAt: at - 1_000, updatedAt: at, selection: { ...selection, hasOptions: false } };
   const state = { messages: workMessages(), getError: undefined as Error | undefined,
-    generate: async (_request: ModelGenerateOptions): Promise<ModelReply> => ({ text: JSON.stringify({ actions: initialActions }) }) };
+    generate: async (_request: ModelGenerateOptions): Promise<ModelReply> => ({ text: JSON.stringify({ actions: initialActions }) }),
+    service: async (_service:string, _operation:string, _args:Record<string, unknown>):Promise<unknown> => [] };
   const requests: ModelGenerateOptions[] = [];
   const listeners: (() => void)[] = [];
   const context = {
     check: false, settings: { selection }, storage: { path: directory },
     chats: { get: async () => { if (state.getError) throw state.getError; return { chat, messages: state.messages }; }, list: async () => [{ ...chat, selection }] },
     model: { generate: async (request: ModelGenerateOptions) => { requests.push(request); return state.generate(request); } },
-    services: { call: async () => [] }, activity: { log: async () => {} },
+    services: { call: async (service:string, operation:string, args:Record<string, unknown>) => state.service(service,operation,args) }, activity: { log: async () => {} },
     ui: { emit: async () => { for (const notify of listeners.splice(0)) notify(); } },
   } as unknown as ShardContext;
   const reflection = new Reflection(context, store, skills);
@@ -187,6 +188,49 @@ describe('background reflection boundaries', () => {
       }
       expect(f.skills.list()).toEqual([]);
     }
+  });
+
+  test('resumed completion reflects new work under the same run without duplicating its boundary', async () => {
+    const f = fixture();
+    await f.capture(f.event('stopped')); await f.settled();
+    f.state.messages.push(message(5, 'assistant', 'The resumed task established a standing tea preference.'));
+    f.state.generate = async () => ({ text: JSON.stringify({ actions: [remember()] }) });
+    const resumed = f.event('completed', { eventId: 'event-resumed', sequence: 2,
+      run: { id: 'run-a', effective: selection, firstUserSeq: 2, consumedSeq: 4, modelTurns: 3 },
+    });
+    await f.capture(resumed); await f.settled();
+    expect(f.requests).toHaveLength(2);
+    expect(f.reflection.jobs().map(job => job.outcome)).toEqual(['stopped', 'completed']);
+    expect(f.store.list()[0]?.content).toBe('The owner enjoys jasmine tea.');
+    await f.capture({ ...resumed, eventId: 'duplicate-delivery' }); await f.settled();
+    expect(f.requests).toHaveLength(2);
+  });
+
+  test('imported skill edits consume the one new global skill allowance and exclude read-only catalog entries', async () => {
+    const f = fixture(), inspected:string[] = [];
+    const packages = ['first-procedure', 'second-procedure'].map(name => {
+      const folderPath=join(f.chat.folder,'owner-skills',name);
+      const skillMd=`---\nname: ${name}\ndescription: Established procedure\n---\n\nRun the established command.\n`;
+      mkdirSync(folderPath,{recursive:true});writeFileSync(join(folderPath,'SKILL.md'),skillMd);
+      return {sourceId:`global:${name}`,folderPath,skillMd,scope:{kind:'global'}};
+    });
+    f.state.service = async (service,operation,args) => {
+      expect(service).toBe('skills');
+      if(operation==='list')return [{sourceId:'core:readonly',readOnly:true},...packages];
+      inspected.push(String(args.sourceId));
+      return packages.find(item=>item.sourceId===args.sourceId);
+    };
+    f.state.generate = async () => ({ text: JSON.stringify({actions:packages.map(item=>({
+      type:'skill',tier:'global',repeatedIn:['message-2','message-4'],
+      input:{operation:'edit',sourceId:item.sourceId,skillMd:item.skillMd.replace('Run the established command.','Run the established command and verify its output.')},
+    }))}) });
+    await f.capture();await f.settled();
+    expect(inspected).toEqual(packages.map(item=>item.sourceId));
+    expect(f.skills.list().map(item=>item.name)).toEqual(['first-procedure']);
+    expect(f.reflection.jobs()[0]?.skipped).toEqual(['This chat already created a global skill']);
+    expect(f.store.db.query('SELECT chat_id,action_id FROM learned_roots').all()).toEqual([
+      {chat_id:f.chat.id,action_id:`${f.reflection.jobs()[0]!.id}:0`},
+    ]);
   });
 
   test('a delayed outcome captured while disabled stays excluded after learning is enabled', async () => {

@@ -9,7 +9,7 @@
     "entry": "ui/index.tsx"
   },
   "server": {
-    "entry": "src/server.ts"
+    "entry": "src/index.ts"
   },
   "provides": [],
   "requires": [],
