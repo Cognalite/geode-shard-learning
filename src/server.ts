@@ -95,12 +95,17 @@ export function learning(context:ShardContext):ShardDefinition {
   if(!context.check) {
     context.lifecycle.subscribe(async(event,signal)=>{
       if(event.type==='run.outcome'||event.type==='compaction.committed')await reflection.capture(event,signal);
+      else if(event.type==='stop')reflection.cancel(event.chat.id);
       else if(event.type==='chat.deleted')skills.deleteChatData(event.chat.id);
     });
     reflection.start();
   }
   return {
     systemPrompt:[{id:'learning',text:guidance}],
+    permissionPolicy(input) {
+      if(input.call.name==='shard_learning__memory_search'&&input.call.arguments.includeProfiles===true&&!store.settings().personalization.enabled)
+        return {decision:'ask',reason:'Personalization is off. Inspect saved profiles for this request?'};
+    },
     tools:Object.fromEntries(['memory_search','memory_manage','recall_history'].map(name=>[name,tool])),
     skills:{list:()=>skills.list(),mutate:(input,signal)=>skills.mutate(input,signal)},
     async context(input,signal) {

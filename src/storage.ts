@@ -96,7 +96,13 @@ export class LearningStore {
       CREATE TABLE IF NOT EXISTS lesson_candidates (scope TEXT NOT NULL, topic TEXT NOT NULL, chat_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,topic,chat_id));
       CREATE TABLE IF NOT EXISTS lesson_chats (chat_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, request TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS learning_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS learning_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS learning_settings_history (at INTEGER NOT NULL, data TEXT NOT NULL);`);
+  }
+
+  settingsAt(at:number):LearningSettings {
+    const row=this.db.query('SELECT data FROM learning_settings_history WHERE at<=? ORDER BY at DESC,rowid DESC LIMIT 1').get(at) as DataRow|null;
+    return row?JSON.parse(row.data):{selfImprovement:{enabled:true},personalization:{enabled:true}};
   }
 
   close(): void { this.db.close(); }
@@ -126,6 +132,7 @@ export class LearningStore {
         }
       }
       this.db.query('INSERT INTO learning_settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(JSON.stringify(settings));
+      this.db.query('INSERT INTO learning_settings_history(at,data) VALUES(?,?)').run(this.#now(),JSON.stringify(settings));
       return settings;
     }).immediate();
   }

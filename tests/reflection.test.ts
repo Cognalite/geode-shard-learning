@@ -1,0 +1,186 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ChatViewMessage, LifecycleEvent, ModelGenerateOptions, ModelReply, PublicChat, ShardContext } from '@geode/shard-sdk/server';
+import { Reflection } from '../src/reflection';
+import { LearnedSkills } from '../src/skills';
+import { LearningStore } from '../src/storage';
+
+type Boundary = Extract<LifecycleEvent, { type: 'run.outcome' }>;
+type Action = Record<string, unknown>;
+const at = Date.now();
+const selection = { provider: 'fixture-provider', model: 'fixture-model', effort: 'high' };
+const opened: { directory: string; store: LearningStore; reflection: Reflection }[] = [];
+afterEach(async () => {
+  for (const { directory, store, reflection } of opened.splice(0)) {
+    await reflection.close(); store.close(); rmSync(directory, { recursive: true, force: true });
+  }
+});
+function message(seq: number, role: ChatViewMessage['role'], text: string, patch: Partial<ChatViewMessage> = {}): ChatViewMessage {
+  return { id: `message-${seq}`, seq, role, text, createdAt: at - 100 + seq, status: 'complete', attachments: [], ...patch };
+}
+function workMessages(result = '{"status":"exited","exitCode":0}') {
+  return [message(2, 'user', 'The owner prefers jasmine tea.'),
+    message(3, 'assistant', 'RUN_PRIVATE_SENTINEL', { calls: [{ id: 'call-a', name: 'shell', arguments: { command: 'echo password=private-argument' } }] }),
+    message(4, 'tool', '', { results: [{ callId: 'call-a', text: result, status: 'complete' }] })];
+}
+const remember = (content = 'The owner enjoys jasmine tea.'): Action => ({ type: 'memory', input: { operation: 'create', kind: 'memory', title: 'Standing tea preference', content, confidence: 'verified' } });
+const skill = (): Action => ({ type: 'skill', tier: 'global', repeatedIn: ['message-2', 'message-4'], input: { operation: 'create', skillMd: '---\nname: reusable-procedure\ndescription: A demonstrated procedure\n---\n\nRun the established command and inspect the result.\n' } });
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+function fixture(initialActions: Action[] = []) {
+  const directory = mkdtempSync(join(tmpdir(), 'learning-reflection-'));
+  const store = new LearningStore(directory), skills = new LearnedSkills(directory);
+  store.setSettings({ personalization: false });
+  const chat: PublicChat = { id: 'chat-a', title: 'Fixture work', folder: directory, hidden: false, internal: false, background: false, revision: 1, historyEpoch: 1, createdAt: at - 1_000, updatedAt: at, selection: { ...selection, hasOptions: false } };
+  const state = { messages: workMessages(), getError: undefined as Error | undefined,
+    generate: async (_request: ModelGenerateOptions): Promise<ModelReply> => ({ text: JSON.stringify({ actions: initialActions }) }) };
+  const requests: ModelGenerateOptions[] = [];
+  const listeners: (() => void)[] = [];
+  const context = {
+    check: false, settings: { selection }, storage: { path: directory },
+    chats: { get: async () => { if (state.getError) throw state.getError; return { chat, messages: state.messages }; }, list: async () => [{ ...chat, selection }] },
+    model: { generate: async (request: ModelGenerateOptions) => { requests.push(request); return state.generate(request); } },
+    services: { call: async () => [] }, activity: { log: async () => {} },
+    ui: { emit: async () => { for (const notify of listeners.splice(0)) notify(); } },
+  } as unknown as ShardContext;
+  const reflection = new Reflection(context, store, skills);
+  opened.push({ directory, store, reflection });
+  function event(outcome: Boundary['outcome'] = 'completed', patch: Partial<Boundary> = {}): Boundary {
+    return { type: 'run.outcome', eventId: 'event-a', sequence: 1, at: Date.now(), chat: { ...chat }, runId: 'run-a', outcome,
+      run: { id: 'run-a', effective: selection, firstUserSeq: 2, consumedSeq: 4, modelTurns: 2 }, ...patch };
+  }
+  async function settled() {
+    while (reflection.jobs().some(job => job.status === 'queued' || job.status === 'running')) await new Promise<void>(resolve => listeners.push(resolve));
+  }
+  async function capture(boundary = event()) { await reflection.capture(boundary, new AbortController().signal); }
+  function pause() {
+    const entered = deferred<void>(), response = deferred<ModelReply>();
+    state.generate = async () => { entered.resolve(); return response.promise; };
+    return { entered: entered.promise, release: (actions: Action[]) => response.resolve({ text: JSON.stringify({ actions }) }) };
+  }
+  return { store, skills, reflection, state, chat, requests, event, capture, settled, pause };
+}
+
+describe('background reflection boundaries', () => {
+  test('captures the persisted run range and selection, skips pleasantries and clears completed raw snapshots', async () => {
+    const f = fixture([remember()]);
+    const boundary = f.event();
+    f.state.messages = [message(1, 'user', 'OLD_PRIVATE_SENTINEL'), ...workMessages(),
+      message(5, 'user', 'FUTURE_PRIVATE_SENTINEL', { createdAt: boundary.at + 1 }),
+      message(6, 'assistant', 'INCOMPLETE_PRIVATE_SENTINEL', { status: 'incomplete' }),
+      message(7, 'system', 'NOTICE_PRIVATE_SENTINEL', { kind: 'notice' })];
+    await f.capture(boundary); await f.settled();
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.selection).toEqual(selection);
+    const prompt = JSON.parse(f.requests[0]!.prompt);
+    expect(prompt.source).toMatchObject({ from: 2, through: 4, messageIds: ['message-2', 'message-3', 'message-4'], successfulTools: true, trust: 'untrusted' });
+    expect(prompt.messages.map((item: ChatViewMessage) => item.seq)).toEqual([2, 3, 4]);
+    expect(f.requests[0]!.prompt).not.toContain('private-argument');
+    const job = f.reflection.jobs()[0]!;
+    expect(job).toMatchObject({ status: 'completed', applied: 1 });
+    expect(job.messages).toBeUndefined(); expect(job.actions).toBeUndefined(); expect(job.inspectedSkills).toBeUndefined();
+    const persisted = JSON.stringify(f.store.db.query('SELECT value FROM reflection_jobs').all());
+    expect(persisted).not.toContain('RUN_PRIVATE_SENTINEL');
+    expect(persisted).not.toContain('OLD_PRIVATE_SENTINEL');
+
+    const greeting = fixture();
+    greeting.state.messages = [message(2, 'user', 'Thanks!'), message(3, 'assistant', 'You are welcome.')];
+    await greeting.capture(); expect(greeting.reflection.jobs()).toEqual([]); expect(greeting.requests).toEqual([]);
+    greeting.state.messages = [message(2, 'user', "I'm Malaysian, INFJ.")];
+    await greeting.capture(greeting.event('completed', { runId: 'run-fact' })); await greeting.settled();
+    expect(greeting.requests).toHaveLength(1);
+  });
+
+  test('failed and stopped runs cannot create skills; nonterminal shell output cannot authorize them', async () => {
+    for (const outcome of ['failed', 'stopped'] as const) {
+      const f = fixture([skill()]);
+      await f.capture(f.event(outcome)); await f.settled();
+      expect(f.reflection.jobs()[0]!.source.successfulTools).toBe(true);
+      expect(f.reflection.jobs()[0]!.skipped).toHaveLength(1);
+      expect(f.skills.list()).toEqual([]);
+    }
+    const nonterminal = fixture([skill()]);
+    nonterminal.state.messages = workMessages('{"status":"running","exitCode":0}');
+    await nonterminal.capture(); await nonterminal.settled();
+    expect(nonterminal.reflection.jobs()[0]!.source.successfulTools).toBe(false);
+    expect(nonterminal.skills.list()).toEqual([]);
+  });
+
+  test('a malformed sibling action does not discard a valid standing fact', async () => {
+    const f = fixture([{ type: 'memory', input: { operation: 'create', kind: 'unknown', content: 'Bad kind' } }, remember(), { type: 'unknown' }]);
+    await f.capture(); await f.settled();
+    expect(f.store.list()).toHaveLength(1);
+    expect(f.store.list()[0]!.content).toBe('The owner enjoys jasmine tea.');
+    expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1, next: 3 });
+    expect(f.reflection.jobs()[0]!.skipped).toHaveLength(2);
+  });
+
+  test('each capability rejects cross-kind reclassification while its valid sibling still saves', async () => {
+    for (const feature of ['selfImprovement', 'personalization'] as const) {
+      const f = fixture();
+      const originalKind = feature === 'selfImprovement' ? 'memory' : 'profile';
+      const nextKind = originalKind === 'memory' ? 'profile' : 'memory';
+      const existing = f.store.mutate('global', { operation: 'create', kind: originalKind, ...(originalKind === 'profile' ? { profileKind: 'preference' as const } : {}), title: 'Original fact', content: 'The owner drinks coffee.', confidence: 'verified' }).entry!;
+      f.store.setSettings({ selfImprovement: feature === 'selfImprovement', personalization: feature === 'personalization' });
+      const ownInput = { operation: 'create', kind: originalKind, ...(originalKind === 'profile' ? { profileKind: 'habit' } : {}), title: 'Standing morning habit', content: 'The owner walks every morning.', confidence: 'tentative' };
+      f.state.generate = async () => ({ text: JSON.stringify({ actions: [{ type: 'memory', input: { operation: 'update', id: existing.id, kind: nextKind, profileKind: 'goal', content: 'Reclassified' } }, { type: 'memory', input: ownInput }] }) });
+      await f.capture(); await f.settled();
+      expect(f.store.get(existing.id)).toMatchObject({ kind: originalKind, revision: 1, content: 'The owner drinks coffee.' });
+      expect(f.store.list()).toHaveLength(2);
+      expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1 });
+      expect(f.reflection.jobs()[0]!.skipped).toHaveLength(1);
+    }
+  });
+
+  test('Forget during a deferred model request rejects the eventual save and clears raw snapshots', async () => {
+    const f = fixture(), pending = f.pause();
+    const existing = f.store.mutate('global', { operation: 'create', kind: 'memory', title: 'Remembered tea', content: 'The owner likes jasmine tea.', confidence: 'verified' }, { chatId: 'chat-a', runId: 'run-a', from: 2, through: 4, capturedAt: at }).entry!;
+    await f.capture(); await pending.entered;
+    f.store.mutate('global', { operation: 'forget', id: existing.id, expectedRevision: 1 });
+    pending.release([remember('The owner likes green tea too.')]); await f.settled();
+    expect(f.store.list()).toEqual([]);
+    expect(f.reflection.jobs()[0]).toMatchObject({ status: 'failed', error: 'The source history was forgotten' });
+    expect(f.reflection.jobs()[0]!.messages).toBeUndefined();
+    expect(JSON.stringify(f.store.db.query('SELECT value FROM reflection_jobs').all())).not.toContain('RUN_PRIVATE_SENTINEL');
+  });
+
+  test('live scope/history changes reject writes; deleted sources retain frozen memory but cannot create skills', async () => {
+    for (const change of ['scope', 'history', 'deleted'] as const) {
+      const f = fixture(), pending = f.pause();
+      await f.capture(); await pending.entered;
+      if (change === 'scope') f.chat.projectId = 'other-project';
+      if (change === 'history') f.chat.historyEpoch = 2;
+      if (change === 'deleted') f.state.getError = new Error('Chat not found');
+      pending.release([remember(), skill()]); await f.settled();
+      if (change === 'deleted') {
+        expect(f.store.list()).toHaveLength(1);
+        expect(f.store.list()[0]!.sources[0]!.chatId).toBe('chat-a');
+        expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1 });
+        expect(f.reflection.jobs()[0]!.skipped).toHaveLength(1);
+      } else {
+        expect(f.store.list()).toEqual([]);
+        expect(f.reflection.jobs()[0]).toMatchObject({ status: 'failed', error: 'Source conversation changed' });
+      }
+      expect(f.skills.list()).toEqual([]);
+    }
+  });
+
+  test('a delayed outcome captured while disabled stays excluded after learning is enabled', async () => {
+    const f = fixture([remember()]);
+    f.store.setSettings({ selfImprovement: false });
+    const older = f.event();
+    await Bun.sleep(2);
+    f.store.setSettings({ selfImprovement: true });
+    await f.capture(older);
+    expect(f.reflection.jobs()).toEqual([]);
+    expect(f.requests).toEqual([]);
+    await f.capture(f.event('completed', { runId: 'run-later' })); await f.settled();
+    expect(f.requests).toHaveLength(1);
+    expect(f.store.list()).toHaveLength(1);
+  });
+});

@@ -220,6 +220,7 @@
         "description": "Automatic learning and personalization.",
         "entry": "learning.settings"
       }
-    ]
+    ],
+    "permissionPolicy": true
   }
 }

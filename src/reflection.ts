@@ -26,7 +26,9 @@ function successfulCalls(messages:ChatViewMessage[]) {
   const calls=new Map(messages.flatMap(message=>(message.calls??[]).map(call=>[call.id,call] as const)));
   return messages.flatMap(message=>(message.results??[]).filter(result=>{
     const call=calls.get(result.callId); if(!call || result.error || result.status==='pending' || result.status==='progress') return false;
-    if(/(?:^|__)(?:shell|process)$/.test(call.name)) return /(?:exit(?:ed)?(?: code)?[":\s]+0|"exitCode"\s*:\s*0)/i.test(result.text);
+    if(/(?:^|__)(?:shell|process)$/.test(call.name)) {
+      try { const outcome=JSON.parse(result.text); return outcome.status==='exited'&&outcome.exitCode===0; } catch { return false; }
+    }
     return true;
   }));
 }
@@ -35,15 +37,22 @@ export class Reflection {
   private running=false;
   private work?:Promise<void>;
   private disposed=false;
+  private controllers=new Map<string,AbortController>();
   constructor(private context:ShardContext, private store:LearningStore, private skills:LearnedSkills) {
     store.db.exec('CREATE TABLE IF NOT EXISTS reflection_jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS learned_roots (chat_id TEXT PRIMARY KEY)');
   }
   jobs() { return (this.store.db.query('SELECT value FROM reflection_jobs ORDER BY rowid').all() as {value:string}[]).map(row=>JSON.parse(row.value) as Job); }
-  private save(job:Job) { this.store.db.query('INSERT INTO reflection_jobs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(job.id,JSON.stringify(job)); }
+  private save(job:Job) { this.store.db.query('INSERT INTO reflection_jobs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(job.id,JSON.stringify(job,(_key,value)=>typeof value==='string'?redact(value):value)); }
   start() { this.kick(); }
+  cancel(chatId:string) {
+    this.controllers.get(chatId)?.abort(new Error('Learning stopped'));
+    for(const job of this.jobs().filter(job=>job.chatId===chatId&&job.status==='queued')) {
+      job.status='failed';job.error='Learning stopped';delete job.messages;delete job.inspectedSkills;this.save(job);
+    }
+  }
   async capture(event:Boundary, signal:AbortSignal) {
     if(excluded(event.chat) || this.context.check) return;
-    const capturedSettings=this.store.settings();
+    const capturedSettings=this.store.settingsAt(event.at);
     if(!capturedSettings.selfImprovement.enabled&&!capturedSettings.personalization.enabled)return;
     if(event.type==='run.outcome' && !event.run.modelTurns) return;
     const scope=scopeOf(event.chat), from=event.type==='run.outcome'?event.run.firstUserSeq??0:0;
@@ -64,7 +73,7 @@ export class Reflection {
     const bounded:ChatViewMessage[]=[]; let remaining=60_000;
     for(const message of [...messages].reverse()) {
       const value={...message,text:message.text.slice(0,4_000),reasoning:undefined,calls:message.calls?.map(call=>({...call,arguments:{}})),results:message.results?.map(result=>({...result,text:result.text.slice(0,2_000)}))};
-      const encoded=redact(JSON.stringify(value)); if(encoded.length>remaining) break;
+      const encoded=JSON.stringify(value,(_key,item)=>typeof item==='string'?redact(item):item); if(encoded.length>remaining) break;
       bounded.unshift(JSON.parse(encoded)); remaining-=encoded.length;
     }
     for(const feature of ['selfImprovement','personalization'] as const) {
@@ -83,42 +92,44 @@ export class Reflection {
   }
   private kick() {
     if(this.running || this.disposed) return; this.running=true;
-    this.work=this.drain().finally(()=>{this.running=false;});
+    this.work=this.drain().finally(()=>{this.running=false;if(!this.disposed&&this.jobs().some(job=>job.status==='queued'))this.kick();});
   }
   private async drain() {
     while(!this.lifetime.signal.aborted) {
       const job=this.jobs().find(job=>job.status==='queued'||job.status==='running'); if(!job) break;
-      try { await this.run(job); }
+      const controller=new AbortController(); this.controllers.set(job.chatId,controller);
+      try { await this.run(job,AbortSignal.any([this.lifetime.signal,controller.signal])); }
       catch(error) {
         if(this.lifetime.signal.aborted) break;
         job.status='failed'; job.error=redact(error instanceof Error?error.message:String(error)).slice(0,500);
         delete job.messages; delete job.inspectedSkills; this.save(job);
         await this.context.activity.log('warn','Learning reflection failed',{jobId:job.id,error:job.error}).catch(()=>{});
       }
+      this.controllers.delete(job.chatId);
       await this.context.ui.emit('changed').catch(()=>{});
     }
   }
   private guard(job:Job) {
-    this.lifetime.signal.throwIfAborted();
+    this.lifetime.signal.throwIfAborted(); this.controllers.get(job.chatId)?.signal.throwIfAborted();
     if(!this.store.settings()[job.feature].enabled) throw new Error('Learning was disabled before the change was saved');
     if(this.store.suppression(job.scope,job.chatId)>= (job.source.from??job.source.through)) throw new Error('The source history was forgotten');
   }
-  private async run(job:Job) {
+  private async run(job:Job,signal:AbortSignal) {
     this.guard(job); job.status='running'; this.save(job);
     if(!job.actions) {
       job.inspectedSkills=[];
       try {
-        const catalog=await this.context.services.call<{sourceId:string;readOnly?:boolean;manualOnly?:boolean}[]>('skills','list',{chatId:job.chatId},this.lifetime.signal);
+        const catalog=await this.context.services.call<{sourceId:string;readOnly?:boolean;manualOnly?:boolean}[]>('skills','list',{chatId:job.chatId},signal);
         for(const summary of catalog.filter(skill=>!skill.readOnly&&!skill.manualOnly).slice(0,3)) {
           try {
-            const inspected=await this.context.services.call<{sourceId:string;skillMd:string;folderPath:string;scope:import('@geode/shard-sdk/server').ShardSkill['scope']}>('skills','inspect',{chatId:job.chatId,sourceId:summary.sourceId},this.lifetime.signal);
+            const inspected=await this.context.services.call<{sourceId:string;skillMd:string;folderPath:string;scope:import('@geode/shard-sdk/server').ShardSkill['scope']}>('skills','inspect',{chatId:job.chatId,sourceId:summary.sourceId},signal);
             if(inspected.skillMd.length<=7_000)job.inspectedSkills.push({sourceId:inspected.sourceId,skillMd:redact(inspected.skillMd),directory:inspected.folderPath,scope:inspected.scope});
           } catch { /* An unavailable package cannot discard otherwise useful memories. */ }
         }
       } catch { /* Reflection can still learn scoped facts when package inspection is unavailable. */ }
       const prompt=redact(JSON.stringify({feature:job.feature,outcome:job.outcome,source:job.source,
         existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLessonTopics:this.store.pendingLessons(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
-      const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},this.lifetime.signal);
+      const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},signal);
       if(reply.truncated) throw new Error('Reflection response was truncated');
       const text=reply.text.trim().replace(/^```(?:json)?\s*|\s*```$/g,'');
       const value=!text || /^No changes needed\.?$/i.test(text)?{actions:[]}:JSON.parse(text);
@@ -126,11 +137,12 @@ export class Reflection {
       job.actions=value.actions; this.save(job);
     }
     this.guard(job);
-    try {
-      const {chat}=await this.context.chats.get(job.chatId,this.lifetime.signal);
-      if(scopeOf(chat)!==job.scope || chat.historyEpoch!==job.historyEpoch || chat.deleting) throw new Error('Source conversation changed');
-    } catch(error) { if(!/not found|unavailable/i.test(String(error))) throw error; }
     for(;job.next<job.actions!.length;job.next++) {
+      let sourceAvailable=true;
+      try {
+        const {chat}=await this.context.chats.get(job.chatId,signal);
+        if(scopeOf(chat)!==job.scope || chat.historyEpoch!==job.historyEpoch || chat.deleting) throw new Error('Source conversation changed');
+      } catch(error) { if(!/not found|unavailable/i.test(String(error))) throw error; sourceAvailable=false; }
       this.guard(job);
       const action=job.actions![job.next], actionId=`${job.id}:${job.next}`;
       try {
@@ -143,14 +155,15 @@ export class Reflection {
           if(job.feature==='personalization'?kind!=='profile':!['memory','lesson'].includes(kind??'')) throw new Error('This learning feature does not own that kind');
           if(/\b(?:progress|status) (?:report|update|so far)\b|\bwaiting for the owner\b|\bnot yet kept\b/i.test(input.content??'')) throw new Error('Task progress is not durable knowledge');
           if(kind==='lesson' && /\b(?:geode|shards?|module_[a-z_]+|call_tool)\b/i.test(`${input.title} ${input.content}`)) {
-            await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:input.title,content:input.content},this.lifetime.signal);
+            await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:input.title,content:input.content},signal);
           } else {
             const result=this.store.mutate(job.scope,{...input,actionId},job.source,{automatic:true});
             if(result.status==='applied') { job.applied++; if(Array.isArray(action.supersedes)&&result.entry) this.store.retire(job.scope,action.supersedes.filter((id:unknown)=>typeof id==='string'&&id!==result.entry!.id),result.entry.kind,job.source); }
           }
         } else if(action.type==='docs-gap' && job.feature==='selfImprovement') {
-          await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:action.input?.title,content:action.input?.content},this.lifetime.signal);
+          await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:action.input?.title,content:action.input?.content},signal);
         } else if(action.type==='skill' && job.feature==='selfImprovement') {
+          if(!sourceAvailable)throw new Error('Skills require an available source conversation');
           if(!job.source.successfulTools || !['completed','checkpoint'].includes(job.outcome)) throw new Error('Skills require successful source-run tools and a successful outcome');
           const repeats=new Set(Array.isArray(action.repeatedIn)?action.repeatedIn:[]);
           if(repeats.size<2 || [...repeats].some(id=>!job.source.messageIds?.includes(id))) throw new Error('A skill requires two retained repetition references');

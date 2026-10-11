@@ -145,6 +145,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     state = await reflected(geode, profileChat);
     expect(state.jobs.find(job => job.chatId === profileChat)!.feature).toBe('personalization');
     expect(state.jobs.find(job => job.chatId === profileChat)!.skipped).toEqual(['This learning feature does not own that kind']);
+    if (!state.entries.some(entry => entry.kind === 'profile')) throw new Error(`Personalization did not save its profile: ${JSON.stringify({ entries: state.entries, jobs: state.jobs })}`);
     expect(state.entries.filter(entry => entry.kind === 'profile')).toEqual([expect.objectContaining({ content: 'I prefer concise answers.' })]);
     expect(state.entries.some(entry => entry.title === 'Disabled feature')).toBe(false);
 
@@ -167,15 +168,20 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     await geode.model.script('Procedure check succeeded.', JSON.stringify({ actions: [{ type: 'skill', tier: 'global', repeatedIn: references, input: { operation: 'create', skillMd: '---\nname: verify-procedure\ndescription: Verify a repeated procedure before relying on it.\n---\n\nRun the established procedure check and inspect its successful result.\n' } }] }));
     writeFileSync(release, 'continue');
     const completed = await geode.chats.wait(skillChat);
-    expect(completed.messages.flatMap(message => message.results ?? []).find(result => result.callId === 'procedure-check')).toMatchObject({ error: undefined });
+    for (const callId of ['procedure-check-first', 'procedure-check']) {
+      const result = completed.messages.flatMap(message => message.results ?? []).find(result => result.callId === callId)!;
+      expect(result).toBeDefined();
+      expect(result.error).toBeUndefined();
+      expect(JSON.parse(result.text)).toMatchObject({ status: 'exited', exitCode: 0 });
+    }
     state = await reflected(geode, skillChat);
     const skillJob = state.jobs.find(job => job.chatId === skillChat)!;
     expect(skillJob.source.successfulTools).toBe(true);
     expect(skillJob.source.messageIds).toEqual(expect.arrayContaining(references));
     expect(skillJob.skipped).toEqual([]);
-    const catalog = await geode.owner.json<{ sourceId: string; name: string; selfWritten?: boolean; backupId?: string }[]>('/api/skills?mode=all');
-    const skill = catalog.find(skill => skill.name === 'verify-procedure')!;
-    expect(skill).toMatchObject({ sourceId: expect.stringMatching(/^shard:learning:/), selfWritten: true, backupId: expect.any(String) });
+    const catalog = await geode.owner.json<{ sourceId: string; name: string; localName?: string; selfWritten?: boolean; backupId?: string }[]>('/api/skills?mode=all');
+    const skill = catalog.find(skill => skill.localName === 'verify-procedure')!;
+    expect(skill).toMatchObject({ name: 'learning:verify-procedure', sourceId: expect.stringMatching(/^shard:learning:/), selfWritten: true, backupId: expect.any(String) });
     const inspected = await geode.owner.json<{ skillMd: string }>(`/api/skills/${encodeURIComponent(skill.sourceId)}?scope=global`);
     expect(inspected.skillMd).toContain('inspect its successful result');
     await geode.owner.action({ type: 'skill', scope: 'global', input: { operation: 'revert', sourceId: skill.sourceId, backupId: skill.backupId } });
