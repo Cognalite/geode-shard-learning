@@ -1,0 +1,57 @@
+import { expect, test } from 'bun:test';
+import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+
+/** One broad owner journey exercises the real UI, routes, storage and Settings drafts. */
+test('Learning page edits, forgets and restores entries and saves independent settings at responsive sizes', async () => {
+  const checkout = process.env.GEODE_CHECKOUT;
+  if (!checkout) throw new Error('Set GEODE_CHECKOUT to the built Geode checkout.');
+  const { startGeode } = await import(pathToFileURL(join(checkout, 'sdk/testing.ts')).href);
+  const fixture = await startGeode({ checkout, shards: [join(import.meta.dir, '..')] });
+  const post = async (path: string, input: unknown) => {
+    const response = await fixture.route('learning', path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
+    expect(response.ok).toBe(true); return response.json();
+  };
+  try {
+    await post('/settings', { selfImprovement: { enabled: false }, personalization: { enabled: true } });
+    for (const [kind, title] of [['memory', 'Owner memory'], ['lesson', 'Verified repair'], ['profile', 'Preferred explanation style']] as const) {
+      await post('/mutate', { operation: 'create', scope: 'global', kind, title, content: `${title} content`, confidence: 'verified', ...(kind === 'profile' ? { profileKind: 'preference' } : {}) });
+    }
+    const page = await fixture.render({ viewport: { width: 1440, height: 900 } });
+    await page.getByRole('button', { name: 'Learning', exact: true }).click();
+    await page.getByRole('heading', { name: 'Learning', exact: true }).waitFor();
+    await page.locator('.learning-node').filter({ hasText: 'Owner memory' }).first().click();
+    const detail = page.locator('.learning-detail');
+    await detail.getByRole('button', { name: 'Edit', exact: true }).click();
+    await detail.getByLabel('Content', { exact: true }).fill('Edited owner memory');
+    await detail.getByRole('button', { name: 'Save', exact: true }).click();
+    await detail.getByText('Edited owner memory', { exact: true }).waitFor();
+    await detail.getByRole('button', { name: 'Forget', exact: true }).click();
+    await detail.getByText('Memory · forgotten', { exact: true }).waitFor();
+    await detail.getByRole('button', { name: 'Undo last change', exact: true }).click();
+    await detail.getByRole('button', { name: 'Edit', exact: true }).waitFor();
+    for (const width of [1440, 768, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      const save = page.getByRole('button', { name: 'Save memory', exact: true });
+      expect(await save.isVisible()).toBe(true);
+      const body = page.locator('.learning-page-body');
+      expect(await body.evaluate((element: HTMLElement) => element.scrollHeight >= element.clientHeight)).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+    await dialog.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'Shards', exact: true }).click();
+    const improvement = dialog.getByRole('switch', { name: 'Self-improvement', exact: true });
+    await improvement.waitFor();
+    expect(await improvement.isChecked()).toBe(false);
+    expect(await dialog.getByRole('switch', { name: 'Personalization', exact: true }).isChecked()).toBe(true);
+    await improvement.check();
+    await dialog.getByTestId('settings-save').click();
+    await page.waitForFunction(() => !document.querySelector('.settings-modal')?.matches('[open]'));
+    const state = await (await fixture.route('learning', '/state')).json();
+    expect(state.settings.selfImprovement.enabled).toBe(true);
+    expect(state.settings.personalization.enabled).toBe(true);
+    expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner memory')).toMatchObject({ content: 'Edited owner memory', state: 'active' });
+  } finally { await fixture.stop(); }
+}, 180_000);
