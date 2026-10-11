@@ -1,6 +1,8 @@
-import { defineModule, NavRow, SettingsIcon, useModulePage } from '@geode/ui';
+import { defineModule, Entry, NavRow, SettingsIcon, useModulePage } from '@geode/ui';
 import LearningPage from './LearningPage';
 import LearningSettings from './LearningSettings';
+
+function LearningPageEntry() { return <Entry name="learning.page" />; }
 
 function LearningNav() {
   const page = useModulePage('page');
@@ -14,6 +16,6 @@ export default defineModule({
   },
   add: [
     { to: 'shell.nav-extras', id: 'navigation', component: LearningNav, order: 20 },
-    { to: 'shell.pages', id: 'page', component: LearningPage, order: 20 },
+    { to: 'shell.pages', id: 'page', component: LearningPageEntry, order: 20 },
   ],
 });

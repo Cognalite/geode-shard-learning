@@ -8,7 +8,7 @@ import { excluded, onlyPleasantries } from '../src/policy';
 
 const { startGeode } = await import(pathToFileURL(join(process.env.GEODE_CHECKOUT!, 'dist/sdk/testing.js')).href);
 const repo = resolve(import.meta.dir, '..');
-interface Job { chatId: string; feature: string; status: string; applied: number; skipped: string[]; error?: string; source: { messageIds: string[]; from: number; through: number; successfulTools?: boolean } }
+interface Job { chatId: string; feature: string; status: string; applied: number; skipped: string[]; error?: string; source: { runId: string; messageIds: string[]; from: number; through: number; successfulTools?: boolean } }
 interface State { entries: Entry[]; jobs: Job[]; settings: LearningSettings; skills: { sourceId: string; backupId?: string }[] }
 interface View { messages: { id: string; role: string; status: string; calls?: { id: string }[]; results?: { callId: string; text: string; error?: boolean }[] }[] }
 
@@ -23,12 +23,13 @@ async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean): P
   do { value = await read(); if (ready(value)) return value; await Bun.sleep(50); } while (Date.now() < deadline);
   throw new Error(`Journey did not settle: ${JSON.stringify(value!)}`);
 }
-async function reflected(geode: GeodeFixture, chatId: string, count: number): Promise<State> {
+async function reflected(geode: GeodeFixture, chatId: string): Promise<State> {
+  const { chat: { run } } = await geode.owner.json<{ chat: { run: { id: string } } }>(`/api/chats/${chatId}`);
   const state = await until(() => route<State>(geode, '/state'), state => {
-    const jobs = state.jobs.filter(job => job.chatId === chatId);
-    return jobs.length >= count && jobs.every(job => ['completed', 'failed'].includes(job.status));
+    const jobs = state.jobs.filter(job => job.source.runId === run.id);
+    return jobs.length > 0 && jobs.every(job => ['completed', 'failed'].includes(job.status));
   });
-  expect(state.jobs.filter(job => job.chatId === chatId).map(job => ({ status: job.status, error: job.error }))).toEqual(Array.from({ length: count }, () => ({ status: 'completed', error: undefined })));
+  expect(state.jobs.filter(job => job.source.runId === run.id).map(job => ({ status: job.status, error: job.error }))).toEqual([{ status: 'completed', error: undefined }]);
   return state;
 }
 function foreground(requests: TestModelRequest[]) { return requests.filter(request => !request.system.includes('You reflect on a completed work segment')); }
@@ -51,7 +52,7 @@ test('helper/check exclusions and pleasantries remain explicit Shard policy', ()
 test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skill Revert', async () => {
   const geode: GeodeFixture = await startGeode({ shards: [{ path: repo, trust: 'native' }] });
   try {
-    expect(await route(geode, '/settings')).toEqual({ selfImprovement: { enabled: true }, personalization: { enabled: true } });
+    expect(await route<LearningSettings>(geode, '/settings')).toEqual({ selfImprovement: { enabled: true }, personalization: { enabled: true } });
     await route(geode, '/settings', { selfImprovement: false, personalization: false });
     const chat = await geode.chats.create('Bicycle storage');
     await geode.model.script('Ready.');
@@ -67,7 +68,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     ] }));
     await geode.chats.send(chat, 'My bicycle is stored at Orchid Quay every winter.');
     await geode.chats.wait(chat);
-    let state = await reflected(geode, chat, 1);
+    let state = await reflected(geode, chat);
     const memory = state.entries.find(entry => entry.kind === 'memory')!;
     expect(memory).toMatchObject({ state: 'active', scope: 'global', revision: 1 });
     expect(memory.sources[0]?.chatId).toBe(chat);
@@ -93,17 +94,17 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     const forgotten = await route<MutationResult>(geode, '/mutate', { operation: 'forget', id: memory.id, expectedRevision: 1 });
     expect(forgotten.entry).toMatchObject({ state: 'forgotten', revision: 2 });
     expect((await tool<{ entries: Entry[] }>(geode, 'memory_search', { query: 'bicycle winter' })).entries).toEqual([]);
-    expect(await tool(geode, 'recall_history', { query: 'Orchid Quay' })).toEqual([]);
+    expect(await tool<unknown[]>(geode, 'recall_history', { query: 'Orchid Quay' })).toEqual([]);
     const restored = await route<MutationResult>(geode, '/mutate', { operation: 'undo', id: memory.id, expectedRevision: 2 });
     expect(restored.entry).toMatchObject({ state: 'active', revision: 3 });
     expect((await tool<{ entries: Entry[] }>(geode, 'memory_search', { query: 'bicycle winter' })).entries.map(entry => entry.id)).toContain(memory.id);
-    expect(await tool(geode, 'recall_history', { query: 'Orchid Quay' })).toEqual([]);
+    expect(await tool<unknown[]>(geode, 'recall_history', { query: 'Orchid Quay' })).toEqual([]);
 
     await route(geode, '/settings', { selfImprovement: true });
     await geode.model.script('Updated.', JSON.stringify({ actions: [{ type: 'memory', input: { operation: 'update', id: memory.id, expectedRevision: 3, kind: 'memory', title: 'Bicycle storage', content: 'My bicycle is now stored at Cedar Wharf every winter.', confidence: 'verified' } }] }));
     await geode.chats.send(chat, 'From now on, my bicycle is stored at Cedar Wharf every winter.');
     await geode.chats.wait(chat);
-    state = await reflected(geode, chat, 2);
+    state = await reflected(geode, chat);
     expect(state.entries.find(entry => entry.id === memory.id)).toMatchObject({ revision: 4, content: 'My bicycle is now stored at Cedar Wharf every winter.' });
     expect(state.jobs.filter(job => job.chatId === chat)[1]!.source.from).toBeGreaterThan(state.jobs[0]!.source.through);
 
@@ -115,7 +116,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     ] }));
     await geode.chats.send(profileChat, 'I prefer concise answers.');
     await geode.chats.wait(profileChat);
-    state = await reflected(geode, profileChat, 1);
+    state = await reflected(geode, profileChat);
     expect(state.jobs.find(job => job.chatId === profileChat)!.feature).toBe('personalization');
     expect(state.jobs.find(job => job.chatId === profileChat)!.skipped).toEqual(['This learning feature does not own that kind']);
     expect(state.entries.filter(entry => entry.kind === 'profile')).toEqual([expect.objectContaining({ content: 'I prefer concise answers.' })]);
@@ -141,7 +142,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     writeFileSync(release, 'continue');
     const completed = await geode.chats.wait(skillChat);
     expect(completed.messages.flatMap(message => message.results ?? []).find(result => result.callId === 'procedure-check')).toMatchObject({ error: undefined });
-    state = await reflected(geode, skillChat, 1);
+    state = await reflected(geode, skillChat);
     const skillJob = state.jobs.find(job => job.chatId === skillChat)!;
     expect(skillJob.source.successfulTools).toBe(true);
     expect(skillJob.source.messageIds).toEqual(expect.arrayContaining(references));

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ChatViewMessage, LifecycleEvent, Selection, ShardContext } from '@geode/shard-sdk/server';
 import type { LearningStore } from './storage';
 import type { Source, MutationInput } from './types';
@@ -9,7 +11,7 @@ type Feature = 'selfImprovement'|'personalization';
 interface Job {
   id:string; feature:Feature; scope:string; chatId:string; rootChatId:string; historyEpoch?:number;
   selection:Selection; source:Source; outcome:string; status:'queued'|'running'|'completed'|'failed';
-  messages?:ChatViewMessage[]; inspectedSkills?:{sourceId:string;skillMd:string}[];
+  messages?:ChatViewMessage[]; inspectedSkills?:{sourceId:string;skillMd:string;directory?:string;scope?:import('@geode/shard-sdk/server').ShardSkill['scope']}[];
   actions?:Record<string, any>[]; next:number; applied:number; skipped:string[]; error?:string;
 }
 export async function transcript(context:ShardContext, chatId:string, signal?:AbortSignal, from=0) {
@@ -57,7 +59,7 @@ export class Reflection {
     const source:Source={chatId:event.chat.id,sourceTarget:sourceTarget(event.chat),chatTitle:event.chat.title,runId:event.runId,messageIds:messages.map(message=>message.id),from:Math.min(...messages.map(message=>message.seq)),through,capturedAt:event.at,
       trust:event.chat.createdByModule || messages.some(message=>message.results?.length)?'untrusted':undefined,
       successfulTools:success.length>0,verifiedFix:failure&&fix?{failureMessageId:failure.id,fixMessageId:fix.id}:undefined,outcome:event.type==='run.outcome'?event.outcome:'checkpoint'};
-    const selection=event.type==='run.outcome'?event.run.effective:await this.selection(event.chat.id);
+    const selection=event.run?.effective??await this.selection(event.chat.id);
     // Bound provider context after computing source gates over the complete permitted range.
     const bounded:ChatViewMessage[]=[]; let remaining=60_000;
     for(const message of [...messages].reverse()) {
@@ -104,9 +106,16 @@ export class Reflection {
   private async run(job:Job) {
     this.guard(job); job.status='running'; this.save(job);
     if(!job.actions) {
-      job.inspectedSkills=this.skills.list().filter(skill=>skill.scope?.kind==='global' || skill.scope?.kind==='project' && job.scope===`project:${skill.scope.projectId}` || skill.scope?.kind==='chat' && skill.scope.chatId===job.rootChatId).slice(0,3).map(skill=>{
-        try { const inspected=this.skills.inspect(`shard:learning:${encodeURIComponent(skill.key)}`); return {sourceId:inspected.sourceId,skillMd:inspected.skillMd}; } catch { return undefined; }
-      }).filter((skill):skill is {sourceId:string;skillMd:string}=>!!skill&&skill.skillMd.length<=7_000);
+      job.inspectedSkills=[];
+      try {
+        const catalog=await this.context.services.call<{sourceId:string;readOnly?:boolean;manualOnly?:boolean}[]>('skills','list',{chatId:job.chatId},this.lifetime.signal);
+        for(const summary of catalog.filter(skill=>!skill.readOnly&&!skill.manualOnly).slice(0,3)) {
+          try {
+            const inspected=await this.context.services.call<{sourceId:string;skillMd:string;folderPath:string;scope:import('@geode/shard-sdk/server').ShardSkill['scope']}>('skills','inspect',{chatId:job.chatId,sourceId:summary.sourceId},this.lifetime.signal);
+            if(inspected.skillMd.length<=7_000)job.inspectedSkills.push({sourceId:inspected.sourceId,skillMd:redact(inspected.skillMd),directory:inspected.folderPath,scope:inspected.scope});
+          } catch { /* An unavailable package cannot discard otherwise useful memories. */ }
+        }
+      } catch { /* Reflection can still learn scoped facts when package inspection is unavailable. */ }
       const prompt=redact(JSON.stringify({feature:job.feature,outcome:job.outcome,source:job.source,
         existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLessonTopics:this.store.pendingLessons(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
       const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},this.lifetime.signal);
@@ -149,7 +158,8 @@ export class Reflection {
           const creating=action.input?.operation!=='edit';
           if(creating && action.tier==='global' && this.store.db.query('SELECT 1 FROM learned_roots WHERE chat_id=?').get(job.rootChatId)) throw new Error('This chat already created a global skill');
           const inspected=job.inspectedSkills?.find(skill=>skill.sourceId===action.input?.sourceId);
-          this.skills.learn({...action.input,tier:action.tier,scope:job.scope==='global'?'global':{kind:'project',projectId:job.scope.slice(8)},chatId:job.rootChatId,inspectedSkillMd:inspected?.skillMd,beforeCommit:()=>this.guard(job)},actionId);
+          const importFrom=inspected?.directory&&inspected.scope&&!inspected.sourceId.startsWith('shard:learning:')?{directory:inspected.directory,scope:inspected.scope,skillMd:readFileSync(join(inspected.directory,'SKILL.md'),'utf8')}:undefined;
+          this.skills.learn({...action.input,tier:action.tier,scope:job.scope==='global'?'global':{kind:'project',projectId:job.scope.slice(8)},chatId:job.rootChatId,inspectedSkillMd:inspected?.skillMd,importFrom,beforeCommit:()=>this.guard(job)},actionId);
           if(creating && action.tier==='global') this.store.db.query('INSERT OR IGNORE INTO learned_roots VALUES (?)').run(job.rootChatId);
         } else throw new Error('Unsupported reflection action');
       } catch(error) { job.skipped.push(redact(error instanceof Error?error.message:String(error)).slice(0,300)); }
