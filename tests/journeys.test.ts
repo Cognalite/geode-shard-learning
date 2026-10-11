@@ -99,7 +99,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     expect(recalled.messages.some(message => message.text.startsWith('[Geode state update') && message.text.includes('Orchid Quay'))).toBe(true);
     expect((await tool<{ entries: Entry[] }>(geode, 'memory_search', { query: 'bicycle winter' })).entries.map(entry => entry.id)).toContain(memory.id);
     const oldHistory = await tool<{ chatId: string; source: string }[]>(geode, 'recall_history', { query: 'Orchid Quay' });
-    expect(oldHistory.some(hit => hit.chatId === chat && hit.source.includes(`geode:chat/${chat}`))).toBe(true);
+    expect(oldHistory.some(hit => hit.chatId === chat && hit.source.includes(`geode://chat/${chat}`))).toBe(true);
 
     const forgotten = await route<MutationResult>(geode, '/mutate', { operation: 'forget', id: memory.id, expectedRevision: 1 });
     expect(forgotten.entry).toMatchObject({ state: 'forgotten', revision: 2 });
@@ -145,7 +145,6 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     state = await reflected(geode, profileChat);
     expect(state.jobs.find(job => job.chatId === profileChat)!.feature).toBe('personalization');
     expect(state.jobs.find(job => job.chatId === profileChat)!.skipped).toEqual(['This learning feature does not own that kind']);
-    if (!state.entries.some(entry => entry.kind === 'profile')) throw new Error(`Personalization did not save its profile: ${JSON.stringify({ entries: state.entries, jobs: state.jobs })}`);
     expect(state.entries.filter(entry => entry.kind === 'profile')).toEqual([expect.objectContaining({ content: 'I prefer concise answers.' })]);
     expect(state.entries.some(entry => entry.title === 'Disabled feature')).toBe(false);
 
@@ -181,7 +180,10 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     expect(skillJob.skipped).toEqual([]);
     const catalog = await geode.owner.json<{ sourceId: string; name: string; localName?: string; selfWritten?: boolean; backupId?: string }[]>('/api/skills?mode=all');
     const skill = catalog.find(skill => skill.localName === 'verify-procedure')!;
-    expect(skill).toMatchObject({ name: 'learning:verify-procedure', sourceId: expect.stringMatching(/^shard:learning:/), selfWritten: true, backupId: expect.any(String) });
+    expect(skill.name).toBe('learning:verify-procedure');
+    expect(skill.sourceId).toMatch(/^shard:learning:/);
+    expect(skill.selfWritten).toBe(true);
+    expect(typeof skill.backupId).toBe('string');
     const inspected = await geode.owner.json<{ skillMd: string }>(`/api/skills/${encodeURIComponent(skill.sourceId)}?scope=global`);
     expect(inspected.skillMd).toContain('inspect its successful result');
     await geode.owner.action({ type: 'skill', scope: 'global', input: { operation: 'revert', sourceId: skill.sourceId, backupId: skill.backupId } });

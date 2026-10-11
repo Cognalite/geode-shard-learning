@@ -83,9 +83,9 @@ export function learning(context:ShardContext):ShardDefinition {
       const hits:unknown[]=[];
       for(const chat of await context.chats.list(signal)) {
         if(chat.id===input.chat.id||excluded(chat)||!scopesOf(scope).includes(scopeOf(chat)))continue;
-        const old=await transcript(context,chat.id,signal),watermark=store.suppression(scopeOf(chat),chat.id);
+        const old=await transcript(context,chat.id,signal),watermark=store.suppression(scope,chat.id);
         const matched=old.messages.filter(message=>message.seq>watermark&&message.status==='complete'&&!message.kind&&query.some(term=>message.text.toLowerCase().includes(term))).slice(-3);
-        hits.push(...matched.map(message=>({chatId:chat.id,chatTitle:chat.title,messageId:message.id,text:message.text.slice(0,2_000),source:`[${chat.title}](geode:chat/${encodeURIComponent(chat.id)})`})));
+        hits.push(...matched.map(message=>({chatId:chat.id,chatTitle:chat.title,messageId:message.id,text:message.text.slice(0,2_000),source:`[${chat.title}](geode://chat/${encodeURIComponent(chat.id)})`})));
         if(hits.length>=12)break;
       }
       value=hits.slice(0,12);

@@ -39,7 +39,7 @@ export class Reflection {
   private disposed=false;
   private controllers=new Map<string,AbortController>();
   constructor(private context:ShardContext, private store:LearningStore, private skills:LearnedSkills) {
-    store.db.exec('CREATE TABLE IF NOT EXISTS reflection_jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS learned_roots (chat_id TEXT PRIMARY KEY)');
+    store.db.exec('CREATE TABLE IF NOT EXISTS reflection_jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS learned_roots (chat_id TEXT PRIMARY KEY, action_id TEXT NOT NULL)');
   }
   jobs() { return (this.store.db.query('SELECT value FROM reflection_jobs ORDER BY rowid').all() as {value:string}[]).map(row=>JSON.parse(row.value) as Job); }
   private save(job:Job) { this.store.db.query('INSERT INTO reflection_jobs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(job.id,JSON.stringify(job,(_key,value)=>typeof value==='string'?redact(value):value)); }
@@ -63,10 +63,15 @@ export class Reflection {
     if(!messages.length || onlyPleasantries(messages)) return;
     const through=Math.max(...messages.map(message=>message.seq)); this.store.observe(scope,event.chat.id,through);
     const success=successfulCalls(messages);
-    const failure=messages.find(message=>message.results?.some(result=>result.error));
-    const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)));
+    const calls=new Map(messages.flatMap(message=>(message.calls??[]).map(call=>[call.id,call] as const)));
+    const failure=messages.find(message=>message.results?.some(result=>{
+      if(result.error)return true;
+      if(!/(?:^|__)(?:shell|process)$/.test(calls.get(result.callId)?.name??''))return false;
+      try {const outcome=JSON.parse(result.text);return outcome.status==='exited'&&typeof outcome.exitCode==='number'&&outcome.exitCode!==0;}catch{return false;}
+    }));
+    const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)&&/(?:^|__)(?:shell|process|module_check|module_ui_check|browser_run)$/.test(calls.get(result.callId)?.name??'')));
     const source:Source={chatId:event.chat.id,sourceTarget:sourceTarget(event.chat),chatTitle:event.chat.title,runId:event.runId,messageIds:messages.map(message=>message.id),from:Math.min(...messages.map(message=>message.seq)),through,capturedAt:event.at,
-      trust:event.chat.createdByModule || messages.some(message=>message.results?.length)?'untrusted':undefined,
+      trust:event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest || messages.some(message=>message.results?.length)?'untrusted':undefined,
       successfulTools:success.length>0,verifiedFix:failure&&fix?{failureMessageId:failure.id,fixMessageId:fix.id}:undefined,outcome:event.type==='run.outcome'?event.outcome:'checkpoint'};
     const selection=event.run?.effective??await this.selection(event.chat.id);
     // Bound provider context after computing source gates over the complete permitted range.
@@ -78,7 +83,8 @@ export class Reflection {
     }
     for(const feature of ['selfImprovement','personalization'] as const) {
       const settings=capturedSettings[feature]; if(!settings.enabled) continue;
-      const id=`${event.runId}:${event.type==='compaction.committed'?event.through:'outcome'}:${feature}`;
+      const boundary=event.type==='compaction.committed'?`checkpoint:${event.through}`:`${event.outcome}:${through}:${event.run.modelTurns??0}`;
+      const id=`${event.runId}:${boundary}:${feature}`;
       if(this.store.db.query('SELECT 1 FROM reflection_jobs WHERE id=?').get(id)) continue;
       const job:Job={id,feature,scope,chatId:event.chat.id,rootChatId:event.chat.worker?.rootChatId??event.chat.id,historyEpoch:page.chat.historyEpoch,
         selection:(settings.selection??selection) as Selection,source,outcome:source.outcome!,status:'queued',messages:bounded,next:0,applied:0,skipped:[]};
@@ -168,12 +174,13 @@ export class Reflection {
           const repeats=new Set(Array.isArray(action.repeatedIn)?action.repeatedIn:[]);
           if(repeats.size<2 || [...repeats].some(id=>!job.source.messageIds?.includes(id))) throw new Error('A skill requires two retained repetition references');
           if(!['chat','global'].includes(action.tier) || action.tier==='global' && job.outcome!=='completed') throw new Error('Checkpoints may only write chat skills');
-          const creating=action.input?.operation!=='edit';
-          if(creating && action.tier==='global' && this.store.db.query('SELECT 1 FROM learned_roots WHERE chat_id=?').get(job.rootChatId)) throw new Error('This chat already created a global skill');
           const inspected=job.inspectedSkills?.find(skill=>skill.sourceId===action.input?.sourceId);
           const importFrom=inspected?.directory&&inspected.scope&&!inspected.sourceId.startsWith('shard:learning:')?{directory:inspected.directory,scope:inspected.scope,skillMd:readFileSync(join(inspected.directory,'SKILL.md'),'utf8')}:undefined;
+          const creating=action.input?.operation!=='edit'||!!importFrom||job.scope!=='global'&&inspected?.scope?.kind==='global';
+          const prior=this.store.db.query('SELECT action_id FROM learned_roots WHERE chat_id=?').get(job.rootChatId) as {action_id:string}|null;
+          if(creating&&action.tier==='global'&&prior&&prior.action_id!==actionId)throw new Error('This chat already created a global skill');
           this.skills.learn({...action.input,tier:action.tier,scope:job.scope==='global'?'global':{kind:'project',projectId:job.scope.slice(8)},chatId:job.rootChatId,inspectedSkillMd:inspected?.skillMd,importFrom,beforeCommit:()=>this.guard(job)},actionId);
-          if(creating && action.tier==='global') this.store.db.query('INSERT OR IGNORE INTO learned_roots VALUES (?)').run(job.rootChatId);
+          if(creating && action.tier==='global') this.store.db.query('INSERT OR IGNORE INTO learned_roots VALUES (?,?)').run(job.rootChatId,actionId);
         } else throw new Error('Unsupported reflection action');
       } catch(error) { job.skipped.push(redact(error instanceof Error?error.message:String(error)).slice(0,300)); }
       this.save({...job,next:job.next+1});

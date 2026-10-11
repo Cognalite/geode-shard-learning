@@ -92,8 +92,10 @@ describe('background reflection boundaries', () => {
     greeting.state.messages = [message(2, 'user', 'Thanks!'), message(3, 'assistant', 'You are welcome.')];
     await greeting.capture(); expect(greeting.reflection.jobs()).toEqual([]); expect(greeting.requests).toEqual([]);
     greeting.state.messages = [message(2, 'user', "I'm Malaysian, INFJ.")];
+    greeting.chat.shardRequest = { id: 'visible-fixture', revision: 'fixture-commit' };
     await greeting.capture(greeting.event('completed', { runId: 'run-fact' })); await greeting.settled();
     expect(greeting.requests).toHaveLength(1);
+    expect(greeting.reflection.jobs()[0]!.source.trust).toBe('untrusted');
   });
 
   test('failed and stopped runs cannot create skills; nonterminal shell output cannot authorize them', async () => {
@@ -109,6 +111,23 @@ describe('background reflection boundaries', () => {
     await nonterminal.capture(); await nonterminal.settled();
     expect(nonterminal.reflection.jobs()[0]!.source.successfulTools).toBe(false);
     expect(nonterminal.skills.list()).toEqual([]);
+
+    const lessonAction = { type: 'memory', input: { operation: 'create', kind: 'lesson', title: 'Database transaction retry', content: 'Retry the complete database transaction after a lock conflict.', confidence: 'verified' } };
+    const fixed = fixture([lessonAction]);
+    fixed.state.messages = [...workMessages('{"status":"exited","exitCode":1}'),
+      message(5, 'assistant', 'Run the fixed check.', { calls: [{ id: 'call-fixed', name: 'shell', arguments: {} }] }),
+      message(6, 'tool', '', { results: [{ callId: 'call-fixed', text: '{"status":"exited","exitCode":0}', status: 'complete' }] })];
+    await fixed.capture(); await fixed.settled();
+    expect(fixed.reflection.jobs()[0]!.source.verifiedFix).toEqual({ failureMessageId: 'message-4', fixMessageId: 'message-6' });
+    expect(fixed.store.list()[0]?.kind).toBe('lesson');
+
+    const unrelated = fixture([lessonAction]);
+    unrelated.state.messages = [...workMessages('{"status":"exited","exitCode":1}'),
+      message(5, 'assistant', 'Read the source.', { calls: [{ id: 'call-read', name: 'file_read', arguments: {} }] }),
+      message(6, 'tool', '', { results: [{ callId: 'call-read', text: 'Source contents', status: 'complete' }] })];
+    await unrelated.capture(); await unrelated.settled();
+    expect(unrelated.reflection.jobs()[0]!.source.verifiedFix).toBeUndefined();
+    expect(unrelated.store.list()).toEqual([]);
   });
 
   test('a malformed sibling action does not discard a valid standing fact', async () => {

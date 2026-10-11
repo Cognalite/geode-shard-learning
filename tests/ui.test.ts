@@ -70,5 +70,19 @@ test('Learning page edits, forgets and restores entries and saves independent se
     expect(state.settings.selfImprovement.enabled).toBe(true);
     expect(state.settings.personalization.enabled).toBe(true);
     expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner memory')).toMatchObject({ content: 'Edited owner memory', state: 'active' });
+    const bootstrap = await fixture.owner.json('/api/bootstrap');
+    await fixture.owner.action({ type: 'settings', settings: { ...bootstrap.settings, theme: 'light', fontSize: 24 } });
+    await dialog.getByRole('button', { name: 'Close settings', exact: true }).click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      await page.screenshot({ path: join(tmpdir(), `learning-page-light-24-${width}.png`), animations: 'disabled' });
+    }
+    const latest = await fixture.owner.json('/api/bootstrap');
+    await fixture.owner.action({ type: 'settings', settings: { ...latest.settings, theme: 'dark', fontSize: 12 } });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: join(tmpdir(), 'learning-page-dark-12.png'), animations: 'disabled' });
   } finally { await fixture.stop(); }
 }, 180_000);
