@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { GeodeFixture, TestModelRequest } from '@geode/shard-sdk/testing';
@@ -35,6 +35,16 @@ async function reflected(geode: GeodeFixture, chatId: string): Promise<State> {
 function foreground(requests: TestModelRequest[]) { return requests.filter(request => !request.system.includes('You reflect on a completed work segment')); }
 async function tool<T>(geode: GeodeFixture, name: string, args: Record<string, unknown>): Promise<T> {
   const result = await geode.callTool(`shard_learning__${name}`, args);
+  expect(result.error).toBeUndefined();
+  return JSON.parse(result.text) as T;
+}
+async function toolIn<T>(geode: GeodeFixture, chatId: string, name: string, args: Record<string, unknown>): Promise<T> {
+  const callId = crypto.randomUUID();
+  await geode.model.script([{ id: callId, name: `shard_learning__${name}`, arguments: args }], 'Tool finished.');
+  await geode.chats.send(chatId, `Call ${name}.`);
+  const view = await geode.chats.wait(chatId);
+  const result = view.messages.flatMap(message => message.results ?? []).find(result => result.callId === callId)!;
+  expect(result).toBeDefined();
   expect(result.error).toBeUndefined();
   return JSON.parse(result.text) as T;
 }
@@ -107,6 +117,22 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     state = await reflected(geode, chat);
     expect(state.entries.find(entry => entry.id === memory.id)).toMatchObject({ revision: 4, content: 'My bicycle is now stored at Cedar Wharf every winter.' });
     expect(state.jobs.filter(job => job.chatId === chat)[1]!.source.from).toBeGreaterThan(state.jobs[0]!.source.through);
+
+    const projectFolder = join(geode.home, 'bicycle-project');
+    mkdirSync(projectFolder);
+    const { chatId: projectChat } = await geode.owner.action<{ chatId: string }>({ type: 'create', folder: projectFolder, title: 'Workshop bicycle keys' });
+    await geode.model.script('Understood.', JSON.stringify({ actions: [{ type: 'memory', input: { operation: 'create', kind: 'memory', title: 'Workshop bicycle keys', content: 'Workshop bicycle keys are stored in the copper cabinet.', confidence: 'verified' } }] }));
+    await geode.chats.send(projectChat, 'Workshop bicycle keys are stored in the copper cabinet.');
+    await geode.chats.wait(projectChat);
+    await reflected(geode, projectChat);
+    const { chat: { projectId } } = await geode.owner.json<{ chat: { projectId: string } }>(`/api/chats/${projectChat}`);
+    const projectState = await route<State>(geode, `/state?scope=${encodeURIComponent(`project:${projectId}`)}`);
+    const projectMemory = projectState.entries.find(entry => entry.title === 'Workshop bicycle keys')!;
+    expect(projectMemory).toMatchObject({ scope: `project:${projectId}`, state: 'active' });
+    await route(geode, '/settings', { selfImprovement: false });
+    const scopedEntries = (await toolIn<{ entries: Entry[] }>(geode, projectChat, 'memory_search', { query: 'bicycle winter workshop keys' })).entries;
+    expect(scopedEntries.map(entry => entry.id)).toEqual(expect.arrayContaining([memory.id, projectMemory.id]));
+    expect((await tool<{ entries: Entry[] }>(geode, 'memory_search', { query: 'workshop bicycle keys' })).entries.some(entry => entry.id === projectMemory.id)).toBe(false);
 
     await route(geode, '/settings', { selfImprovement: false, personalization: true });
     const profileChat = await geode.chats.create('Answer preference');

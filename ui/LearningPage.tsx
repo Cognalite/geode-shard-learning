@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { Markdown, PageHead, PageTopbar, SettingsIcon, useAppUi, useChats, useClient, useConnection, useModuleEvent, useModulePage, useModuleRoute, useSettings, type SkillPackageView, type SkillSummary } from '@geode/ui';
+import { Markdown, PageHead, PageTopbar, SettingsIcon, useAppUi, useChats, useClient, useConnection, useModuleEvent, useModuleRoute, useSettings, type SkillPackageView, type SkillSummary } from '@geode/ui';
 import type { Draft, Entry, LearningEvent, MutationInput, Revision, Source } from '../src/types';
 import { dateTime, jsonPost, monthKey, monthLabel, readResponse, type LearningState } from './state';
 import './learning.css';
@@ -8,12 +8,13 @@ const kindLabels = { memory: 'Memory', profile: 'Profile', lesson: 'Lesson' };
 type Selection = { kind: 'entry' | 'event' | 'skill'; id: string };
 
 export default function LearningPage() {
-  const page = useModulePage('page'), ui = useAppUi();
-  return page.active ? <div className="learning-page"><PageTopbar onOpenNavigation={() => ui.setSidebarOpen(true)} /><LearningContent /></div> : null;
+  const ui = useAppUi();
+  return <div className="learning-page"><PageTopbar onOpenNavigation={() => ui.setSidebarOpen(true)} /><LearningContent /></div>;
 }
 
 function LearningContent() {
   const [scope, setScope] = useState('global'), [state, setState] = useState<LearningState>(), [error, setError] = useState(''), [loading, setLoading] = useState(true);
+  const [scopes, setScopes] = useState<LearningState['scopes']>([{ scope: 'global', name: 'Global' }]);
   const [selection, setSelection] = useState<Selection>(), [through, setThrough] = useState<string>(), [creating, setCreating] = useState(false);
   const route = useModuleRoute('/state?scope=' + encodeURIComponent(scope)), mutation = useModuleRoute('/mutate'), connection = useConnection();
   const settings = useSettings();
@@ -21,7 +22,7 @@ function LearningContent() {
   const load = useCallback(async () => {
     const version = ++generation.current;
     setLoading(true);
-    try { const next = await readResponse<LearningState>(await route()); if (version === generation.current) { setState(next); setError(''); } }
+    try { const next = await readResponse<LearningState>(await route()); if (version === generation.current) { setState(next); setScopes(next.scopes); setError(''); } }
     catch (error) { if (version === generation.current) setError(error instanceof Error ? error.message : 'Learning could not be loaded.'); }
     finally { if (version === generation.current) setLoading(false); }
   }, [route]);
@@ -37,7 +38,6 @@ function LearningContent() {
   const skill = selection?.kind === 'skill' ? state?.skills.find(skill => skill.sourceId === selection.id) : undefined;
   const save = async (input: MutationInput) => { await readResponse(await mutation(jsonPost({ ...input, scope }))); await load(); };
   const select = (selection: Selection) => { setSelection(selection); setCreating(false); };
-  const scopes = state?.scopes ?? [{ scope: 'global', name: 'Global' }];
   return <div className="learning-page-body">
     <div className="learning-page-heading"><PageHead id="learning-page-title" title="Learning" lead="What Geode remembers, learns and carries into the next task." action={<button type="button" className="page-primary" onClick={() => { setCreating(true); setSelection(undefined); }} disabled={!state}>Save memory</button>} />
       <label className="learning-scope">Scope<select value={scope} onChange={event => setScope(event.target.value)}>{scopes.map(option => <option key={option.scope} value={option.scope}>{option.name}{option.available === false ? ' · unavailable' : ''}</option>)}</select></label>
