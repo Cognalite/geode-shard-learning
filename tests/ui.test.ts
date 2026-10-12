@@ -51,15 +51,16 @@ test('Learning page edits, forgets and restores entries and saves independent se
       expect(await body.evaluate((element: HTMLElement) => element.scrollHeight >= element.clientHeight)).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole('button', { name: 'Settings', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-    await dialog.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'Shards', exact: true }).click();
-    const improvement = dialog.getByRole('switch', { name: 'Self-improvement', exact: true });
+    await page.locator('[data-nav="shards"]').click();
+    await page.getByRole('tab', { name: 'Installed', exact: true }).click();
+    await page.getByRole('list', { name: 'Installed Shards' }).getByRole('button', { name: 'Learning Loop', exact: true }).click();
+    const settings = page.locator('[data-shard-detail="learning"] [data-shard-section="settings"]');
+    const improvement = settings.getByRole('switch', { name: 'Self-improvement', exact: true });
     await improvement.waitFor();
     expect(await improvement.isChecked()).toBe(false);
-    expect(await dialog.getByRole('switch', { name: 'Personalization', exact: true }).isChecked()).toBe(true);
+    expect(await settings.getByRole('switch', { name: 'Personalization', exact: true }).isChecked()).toBe(true);
     await improvement.check();
-    await dialog.getByTestId('settings-save').click();
+    await settings.getByRole('button', { name: 'Save', exact: true }).click();
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       const stored = await (await fixture.route('learning', '/state')).json();
@@ -72,7 +73,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
     expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner memory')).toMatchObject({ content: 'Edited owner memory', state: 'active' });
     const bootstrap = await fixture.owner.json('/api/bootstrap');
     await fixture.owner.action({ type: 'settings', settings: { ...bootstrap.settings, theme: 'light', fontSize: 24 } });
-    await dialog.getByRole('button', { name: 'Close settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Learning', exact: true }).click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
