@@ -2,11 +2,14 @@ import { expect, test } from 'bun:test';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 
 /** One broad owner journey exercises the real UI, routes, storage and Settings drafts. */
 test('Learning page edits, forgets and restores entries and saves independent settings at responsive sizes', async () => {
   const checkout = process.env.GEODE_CHECKOUT;
   if (!checkout) throw new Error('Set GEODE_CHECKOUT to the built Geode checkout.');
+  const output = process.env.GEODE_TEST_RESULTS ?? tmpdir();
+  mkdirSync(output, { recursive: true });
   const { startGeode } = await import(pathToFileURL(join(checkout, 'sdk/testing.ts')).href);
   const fixture = await startGeode({ checkout, shards: [join(import.meta.dir, '..')] });
   const post = async (path: string, input: unknown) => {
@@ -46,7 +49,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
       expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
       const save = page.getByRole('button', { name: 'Save memory', exact: true });
       expect(await save.isVisible()).toBe(true);
-      await page.screenshot({ path: join(tmpdir(), `learning-page-${width}.png`), animations: 'disabled' });
+      await page.screenshot({ path: join(output, `learning-page-${width}.png`), animations: 'disabled' });
       const body = page.locator('.learning-page-body');
       expect(await body.evaluate((element: HTMLElement) => element.scrollHeight >= element.clientHeight)).toBe(true);
     }
@@ -54,7 +57,9 @@ test('Learning page edits, forgets and restores entries and saves independent se
     await page.locator('[data-nav="shards"]').click();
     await page.getByRole('tab', { name: 'Installed', exact: true }).click();
     await page.getByRole('list', { name: 'Installed Shards' }).getByRole('button', { name: 'Learning Loop', exact: true }).click();
-    const settings = page.locator('[data-shard-detail="learning"] [data-shard-section="settings"]');
+    const panel = page.locator('[data-shard-detail="learning"]');
+    await panel.getByRole('tab', { name: 'Settings', exact: true }).click();
+    const settings = panel.locator('[data-shard-section="settings"]');
     const improvement = settings.getByRole('switch', { name: 'Self-improvement', exact: true });
     await improvement.waitFor();
     expect(await improvement.isChecked()).toBe(false);
@@ -71,6 +76,12 @@ test('Learning page edits, forgets and restores entries and saves independent se
     expect(state.settings.selfImprovement.enabled).toBe(true);
     expect(state.settings.personalization.enabled).toBe(true);
     expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner memory')).toMatchObject({ content: 'Edited owner memory', state: 'active' });
+    for (const width of [1440, 768, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      expect(await settings.evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      await page.screenshot({ path: join(output, `learning-settings-${width}.png`), animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
     const bootstrap = await fixture.owner.json('/api/bootstrap');
     await fixture.owner.action({ type: 'settings', settings: { ...bootstrap.settings, theme: 'light', fontSize: 24 } });
     await page.getByRole('button', { name: 'Learning', exact: true }).click();
@@ -78,12 +89,12 @@ test('Learning page edits, forgets and restores entries and saves independent se
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-      await page.screenshot({ path: join(tmpdir(), `learning-page-light-24-${width}.png`), animations: 'disabled' });
+      await page.screenshot({ path: join(output, `learning-page-light-24-${width}.png`), animations: 'disabled' });
     }
     const latest = await fixture.owner.json('/api/bootstrap');
     await fixture.owner.action({ type: 'settings', settings: { ...latest.settings, theme: 'dark', fontSize: 12 } });
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.screenshot({ path: join(tmpdir(), 'learning-page-dark-12.png'), animations: 'disabled' });
+    await page.screenshot({ path: join(output, 'learning-page-dark-12.png'), animations: 'disabled' });
   } finally { await fixture.stop(); }
 }, 180_000);
