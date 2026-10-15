@@ -7,11 +7,11 @@ import { LearningStore, type Draft, type Source } from '../src/storage';
 const opened: { store: LearningStore; directory: string }[] = [];
 const initial = Date.UTC(2026, 9, 12);
 function fixture() {
-  let now = initial;
+  let now = initial, monotonic = 0;
   const directory = mkdtempSync(join(tmpdir(), 'learning-storage-'));
-  const store = new LearningStore(directory, { now: () => now });
+  const store = new LearningStore(directory, { now: () => now, monotonic: () => monotonic });
   opened.push({ store, directory });
-  return { store, directory, advance: (ms: number) => { now += ms; } };
+  return { store, directory, advance: (ms: number) => { now += ms; }, tick: () => ++monotonic };
 }
 afterEach(() => { for (const { store, directory } of opened.splice(0)) { store.close(); rmSync(directory, { recursive: true, force: true }); } });
 const draft = (patch: Partial<Draft> = {}): Draft => ({ kind: 'memory', title: 'Tea preference', content: 'The owner drinks jasmine tea.', confidence: 'verified', ...patch });
@@ -211,6 +211,27 @@ test('settings persist and model overrides can be cleared', () => {
   try { expect(second.settings().selfImprovement.selection?.model).toBe('gpt-test'); } finally { second.close(); }
   expect(store.setSettings({ selfImprovement: { selection: null } }).selfImprovement).toEqual({ enabled: false });
   expect(() => store.setSettings({ personalization: { enabled: 'yes' } } as never)).toThrow();
+});
+
+test.each(['before-save', 'after-save'] as const)('wall-clock rollback %s preserves outcome-time settings and delayed outcomes', timing => {
+  const { store, advance, tick } = fixture();
+  store.setSettings({ selfImprovement: true, personalization: false });
+  const older = tick();
+  if (timing === 'before-save') advance(-1_000);
+  tick();
+  const current = store.setSettings({ selfImprovement: false, personalization: true });
+  if (timing === 'after-save') advance(-1_000);
+  const outcome = tick();
+  expect(store.settingsAt(outcome)).toEqual(current);
+  expect(store.settingsAt(older)).toEqual({ selfImprovement: { enabled: true }, personalization: { enabled: false } });
+});
+
+test('a new runtime seeds settings history from durable current settings', () => {
+  const { store, directory, tick } = fixture();
+  tick(); store.setSettings({ selfImprovement: false, personalization: true });
+  const restarted = new LearningStore(directory, { monotonic: () => 0 });
+  try { expect(restarted.settingsAt(0)).toEqual(store.settings()); }
+  finally { restarted.close(); }
 });
 
 test('credentials are redacted in entries, revisions, events and replay requests', () => {

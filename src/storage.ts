@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { monotonicNow } from '@geode/shard-sdk/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -81,11 +82,13 @@ type Candidate = { draft: Draft; source: Source };
 export class LearningStore {
   readonly db: Database;
   readonly #now: () => number;
+  readonly #monotonic: () => number;
 
-  constructor(directory: string, options: { now?: () => number } = {}) {
+  constructor(directory: string, options: { now?: () => number; monotonic?: () => number } = {}) {
     mkdirSync(directory, { recursive: true });
     this.db = new Database(join(directory, 'learning.sqlite'), { create: true, strict: true });
     this.#now = options.now ?? Date.now;
+    this.#monotonic = options.monotonic ?? monotonicNow;
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, scope TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS entry_scope ON entries(scope,state);
@@ -97,7 +100,10 @@ export class LearningStore {
       CREATE TABLE IF NOT EXISTS lesson_chats (chat_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, request TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS learning_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS learning_settings_history (at INTEGER NOT NULL, data TEXT NOT NULL);`);
+      DROP TABLE IF EXISTS learning_settings_history;
+      CREATE TEMP TABLE learning_settings_history (at REAL NOT NULL, data TEXT NOT NULL);`);
+    // Lifecycle events are live: only this runtime's settings changes need a monotonic history.
+    this.db.query('INSERT INTO learning_settings_history(at,data) VALUES(0,?)').run(JSON.stringify(this.settings()));
   }
 
   settingsAt(at:number):LearningSettings {
@@ -132,7 +138,7 @@ export class LearningStore {
         }
       }
       this.db.query('INSERT INTO learning_settings(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(JSON.stringify(settings));
-      this.db.query('INSERT INTO learning_settings_history(at,data) VALUES(?,?)').run(this.#now(),JSON.stringify(settings));
+      this.db.query('INSERT INTO learning_settings_history(at,data) VALUES(?,?)').run(this.#monotonic(),JSON.stringify(settings));
       return settings;
     }).immediate();
   }

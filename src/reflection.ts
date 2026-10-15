@@ -52,13 +52,13 @@ export class Reflection {
   }
   async capture(event:Boundary, signal:AbortSignal) {
     if(excluded(event.chat) || this.context.check) return;
-    const capturedSettings=this.store.settingsAt(event.at);
+    const capturedSettings=this.store.settingsAt(event.monotonicAt);
     if(!capturedSettings.selfImprovement.enabled&&!capturedSettings.personalization.enabled)return;
     if(event.type==='run.outcome' && !event.run.modelTurns) return;
     const scope=scopeOf(event.chat), from=event.type==='run.outcome'?event.run.firstUserSeq??0:0;
     const page=await transcript(this.context,event.chat.id,signal,from);
     const selected=event.type==='compaction.committed'?new Set(event.messageIds):undefined;
-    const messages=page.messages.filter(message=>message.createdAt<=event.at && message.seq>this.store.suppression(scope,event.chat.id)
+    const messages=page.messages.filter(message=>message.seq<=event.through && message.seq>this.store.suppression(scope,event.chat.id)
       && (selected?selected.has(message.id):true) && message.status==='complete' && !message.kind);
     if(!messages.length || onlyPleasantries(messages)) return;
     const through=Math.max(...messages.map(message=>message.seq)); this.store.observe(scope,event.chat.id,through);

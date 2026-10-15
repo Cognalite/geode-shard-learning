@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monotonicNow } from '@geode/shard-sdk/server';
 import type { ChatViewMessage, LifecycleEvent, ModelGenerateOptions, ModelReply, PublicChat, ShardContext } from '@geode/shard-sdk/server';
 import { Reflection } from '../src/reflection';
 import { LearnedSkills } from '../src/skills';
@@ -32,9 +33,9 @@ function deferred<T>() {
   const promise = new Promise<T>(complete => { resolve = complete; });
   return { promise, resolve };
 }
-function fixture(initialActions: Action[] = []) {
+function fixture(initialActions: Action[] = [], clock: { now?: () => number; monotonic?: () => number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'learning-reflection-'));
-  const store = new LearningStore(directory), skills = new LearnedSkills(directory);
+  const store = new LearningStore(directory, clock), skills = new LearnedSkills(directory);
   store.setSettings({ personalization: false });
   const chat: PublicChat = { id: 'chat-a', title: 'Fixture work', folder: directory, hidden: false, internal: false, background: false, revision: 1, historyEpoch: 1, createdAt: at - 1_000, updatedAt: at, selection: { ...selection, hasOptions: false } };
   const state = { messages: workMessages(), getError: undefined as Error | undefined,
@@ -52,7 +53,7 @@ function fixture(initialActions: Action[] = []) {
   const reflection = new Reflection(context, store, skills);
   opened.push({ directory, store, reflection });
   function event(outcome: Boundary['outcome'] = 'completed', patch: Partial<Boundary> = {}): Boundary {
-    return { type: 'run.outcome', eventId: 'event-a', sequence: 1, at: Date.now(), chat: { ...chat }, runId: 'run-a', outcome,
+    return { type: 'run.outcome', eventId: 'event-a', sequence: 1, at: (clock.now ?? Date.now)(), monotonicAt: (clock.monotonic ?? monotonicNow)(), through: Math.max(0, ...state.messages.map(message => message.seq)), chat: { ...chat }, runId: 'run-a', outcome,
       run: { id: 'run-a', effective: selection, firstUserSeq: 2, consumedSeq: 4, modelTurns: 2 }, ...patch };
   }
   async function settled() {
@@ -233,11 +234,31 @@ describe('background reflection boundaries', () => {
     ]);
   });
 
+  test.each(['before-save', 'after-save'] as const)('wall-clock rollback %s retains completed evidence and outcome-time settings', async timing => {
+    let now = at + 1_000, monotonic = 1;
+    const f = fixture([remember()], { now: () => now, monotonic: () => monotonic });
+    f.store.setSettings({ selfImprovement: false });
+    monotonic++;
+    if (timing === 'before-save') now -= 2_000;
+    f.store.setSettings({ selfImprovement: true, personalization: false });
+    monotonic++;
+    now = timing === 'before-save' ? at + 2_000 : at - 1_000;
+    const boundary = f.event();
+    // A later message has an earlier wall timestamp after another adjustment.
+    f.state.messages.push(message(5, 'user', 'FUTURE_PRIVATE_SENTINEL', { createdAt: boundary.at - 2_000 }));
+    await f.capture(boundary); await f.settled();
+    expect(f.requests).toHaveLength(1);
+    expect(JSON.parse(f.requests[0]!.prompt).messages.map((item: ChatViewMessage) => item.seq)).toEqual([2, 3, 4]);
+    expect(f.store.list()).toHaveLength(1);
+    expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1 });
+  });
+
   test('a delayed outcome captured while disabled stays excluded after learning is enabled', async () => {
-    const f = fixture([remember()]);
+    let monotonic = 1;
+    const f = fixture([remember()], { monotonic: () => monotonic });
     f.store.setSettings({ selfImprovement: false });
     const older = f.event();
-    await Bun.sleep(2);
+    monotonic++;
     f.store.setSettings({ selfImprovement: true });
     await f.capture(older);
     expect(f.reflection.jobs()).toEqual([]);

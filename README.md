@@ -8,7 +8,7 @@ Shards → Learning → Settings controls Self-improvement and Personalization i
 
 Storage belongs to this Shard’s storage directory: its SQLite database holds entries, revision history, events, evidence suppression and feature settings; ordinary skill folders and their latest automatic backups live beside it. Geode includes Shard storage in snapshots and undo. No old core memories, profiles or backups are migrated.
 
-The agent tools are `memory_search`, `memory_manage` and `recall_history`. Foreground management goes through ordinary tool review. Automatic reflection uses persisted run evidence and excludes hidden helper chats, check chats and runs without useful model work. Skills remain ordinary `SKILL.md` packages; core handles their catalog, scope filtering and progressive loading, while this Shard owns automatic writes and Revert.
+The agent tools are `memory_search`, `memory_manage` and `recall_history`. Foreground management goes through ordinary tool review. Automatic reflection uses the exact persisted message sequence boundary and settings active at the outcome, even if the system clock changes. It excludes hidden helper chats, check chats and runs without useful model work. Settings history is local to the current runtime; durable settings seed it on startup because lifecycle events never replay. Skills remain ordinary `SKILL.md` packages; core handles their catalog, scope filtering and progressive loading, while this Shard owns automatic writes and Revert.
 
 Run the tests with Bun 1.4.2 or newer:
 
