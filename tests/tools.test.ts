@@ -15,17 +15,17 @@ test('pending steering cannot authorize an earlier memory tool, and disabled pro
   const chat={id:'chat-a',folder:home,title:'Notes',revision:1,createdAt:1,updatedAt:2,selection:{provider:'test',model:'test',hasOptions:false}};
   const context={check:true,storage:{path:home},settings:{},chats:{get:async()=>({chat,messages}),list:async()=>[chat]},ui:{emit:async()=>{}}} as unknown as ShardContext;
   const shard=learning(context),signal=new AbortController().signal;
-  const route=async(path:string,body?:unknown)=>shard.route!({path,method:body?'POST':'GET',headers:[],...(body?{body:Buffer.from(JSON.stringify(body)).toString('base64')}:{})},signal);
+  const route=async(path:string,body?:unknown)=>shard.routes!({path,method:body?'POST':'GET',headers:[],...(body?{body:Buffer.from(JSON.stringify(body)).toString('base64')}:{})},signal,context);
   try {
     await route('/settings',{selfImprovement:false,personalization:false});
-    const invoke=()=>shard.tools!.memory_manage!({name:'memory_manage',callId:crypto.randomUUID(),chat:{id:chat.id,folder:home},args:{input:{operation:'create',kind:'memory',title:'Favorite tea',content:'The owner enjoys jasmine tea.'}}},signal,async()=>{});
+    const invoke=()=>shard.tool({name:'memory_manage',callId:crypto.randomUUID(),chat:{id:chat.id,folder:home},args:{input:{operation:'create',kind:'memory',title:'Favorite tea',content:'The owner enjoys jasmine tea.'}}},signal);
     const first=await invoke();expect(JSON.parse(first.text).status).toBe('suppressed');
     expect((await (await route('/state')).json()).entries).toEqual([]);
     messages[1]!.status='complete';
     const second=await invoke();expect(JSON.parse(second.text).status).toBe('applied');
     expect((await (await route('/state')).json()).entries[0].sources[0].messageIds).toEqual(['steering']);
-    expect(await shard.permissionPolicy!({chatId:chat.id,runId:'run',authorityChatId:chat.id,mode:'manual',background:false,scope:{kind:'learning',label:'Profiles'},call:{id:'p',name:'shard_learning__memory_search',arguments:{includeProfiles:true}}} satisfies PermissionPolicyInput,signal)).toMatchObject({decision:'ask'});
-  } finally {await shard.shutdown!();rmSync(home,{recursive:true,force:true});}
+    expect(await shard.permissionPolicy!({chatId:chat.id,runId:'run',authorityChatId:chat.id,mode:'manual',background:false,scope:{kind:'learning',label:'Profiles'},call:{id:'p',name:'shard_learning__memory_search',arguments:{includeProfiles:true}}} satisfies PermissionPolicyInput,signal,context)).toMatchObject({decision:'ask'});
+  } finally {await shard.shutdown!(context);rmSync(home,{recursive:true,force:true});}
 });
 
 test('state snapshots entries and reflection progress together before source metadata awaits', async () => {
@@ -34,7 +34,7 @@ test('state snapshots entries and reflection progress together before source met
   let advance: (()=>void)|undefined;
   const context={check:true,storage:{path:home},settings:{},chats:{list:async()=>{advance?.();advance=undefined;return [];}},ui:{emit:async()=>{}}} as unknown as ShardContext;
   const shard=learning(context),signal=new AbortController().signal;
-  const state=async()=>await (await shard.route!({path:'/state',method:'GET',headers:[]},signal)).json();
+  const state=async()=>await (await shard.routes!({path:'/state',method:'GET',headers:[]},signal,context)).json();
   try {
     const memory=store.mutate('global',{operation:'create',kind:'memory',title:'Bicycle storage',content:'The bicycle is stored at Orchid Quay.',confidence:'verified'}).entry!;
     const queued={id:'reflection-a',status:'queued',applied:0};
@@ -57,5 +57,5 @@ test('state snapshots entries and reflection progress together before source met
     expect(after.settings.selfImprovement.enabled).toBe(false);
     expect(after.events).toHaveLength(2);
     expect(after.revisions.map((revision:{revision:number})=>revision.revision)).toEqual([2,1]);
-  } finally {await shard.shutdown!();store.close();rmSync(home,{recursive:true,force:true});}
+  } finally {await shard.shutdown!(context);store.close();rmSync(home,{recursive:true,force:true});}
 });

@@ -10,6 +10,7 @@ function LearningNav() {
 }
 
 export default defineModule({
+  settings: [{ id: 'learning', title: 'Learning', description: 'Automatic learning and personalization.', entry: 'learning.settings' }],
   entries: {
     'learning.page': { component: LearningPage, source: ['ui/LearningPage.tsx', 'ui/state.ts', 'ui/learning.css'], description: 'Memory, lessons, profiles and learned skills over time.' },
     'learning.settings': { component: LearningSettings, source: ['ui/LearningSettings.tsx', 'ui/state.ts'], description: 'Self-improvement and Personalization with task model overrides.' },
