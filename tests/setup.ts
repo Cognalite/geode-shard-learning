@@ -1,12 +1,7 @@
-import { plugin } from 'bun';
+import { mock } from 'bun:test';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // Unit tests use the same host-owned SDK as the real-server feature journeys.
-plugin({
-  name: 'geode-sdk',
-  setup(build) {
-    build.onResolve({ filter: /^@geode\/shard-sdk\/server$/ }, () => ({
-      path: join(process.env.GEODE_CHECKOUT!, 'dist/sdk/server.js'),
-    }));
-  },
-});
+const sdk = { ...await import(pathToFileURL(join(process.env.GEODE_CHECKOUT!, 'dist/sdk/server.js')).href) };
+mock.module('@geode/shard-sdk/server', () => sdk);
