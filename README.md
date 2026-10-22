@@ -6,7 +6,7 @@ Geode’s Native Learning Shard owns scoped memories, lessons, profiles, recall,
 
 Version 2.0.0 uses Shard format 3, server SDK 3.0.0 and UI 2.3.0. Geode installs this repository as `learning`. The conventional server entry is `server/index.ts`; declarations sit beside their handlers and `start(context)` initializes storage and reflection. The UI entry is `ui/index.tsx`, including the Learning Settings section. Skills are generated dynamically in Shard storage, not bundled as static packages.
 
-This Shard has no package dependencies. Geode generates compiler configuration and SDK/UI links in installed repositories; `package.json`, lockfiles, `tsconfig.json` and `.gitignore` are not needed here. The root `test.ts` preserves `bun run test` without a package manifest and resolves the host SDK through `GEODE_CHECKOUT`.
+This Shard has no package dependencies. Geode generates compiler configuration and SDK/UI links in installed repositories; lockfiles, `tsconfig.json` and `.gitignore` are not needed here. A minimal `package.json` routes `bun run test` through `test.ts`, which preloads the host SDK from `GEODE_CHECKOUT`. Bun otherwise treats `bun run test` as its built-in test command and bypasses that runner.
 
 ## Verification
 
