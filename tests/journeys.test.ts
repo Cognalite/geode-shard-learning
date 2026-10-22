@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { GeodeFixture, TestModelRequest } from '@geode/shard-sdk/testing';
 import type { Entry, LearningSettings, MutationResult } from '../src/types';
-import { excluded, onlyPleasantries } from '../src/policy';
+import { excluded, guidance, onlyPleasantries } from '../src/policy';
 
 const { startGeode } = await import(pathToFileURL(join(process.env.GEODE_CHECKOUT!, 'dist/sdk/testing.js')).href);
 const repo = resolve(import.meta.dir, '..');
@@ -87,6 +87,7 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     expect(state.jobs[0]!.skipped).toEqual(['This learning feature does not own that kind']);
     expect((await geode.owner.json<{ entries: { title: string }[] }>('/api/docs-gaps')).entries.some(entry => entry.title === 'Learning source links')).toBe(true);
     const beforeRecall = foreground(await geode.model.requests())[0]!;
+    expect(beforeRecall.system).toContain(guidance);
 
     await route(geode, '/settings', { selfImprovement: false });
     await geode.model.script('Your bicycle is stored at Orchid Quay.');
