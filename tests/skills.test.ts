@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { LearnedSkills, redactSkillText, type LearnSkillInput } from '../src/skills';
 
+const testOn = (os: 'posix' | 'windows', name: string, fn: () => unknown) => ((os === 'windows' ? process.platform === 'win32' : process.platform !== 'win32') ? test : test.skip)(name, fn as () => void | Promise<unknown>);
 const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
 function setup() {
@@ -50,17 +51,16 @@ describe('Shard-owned learned skills', () => {
     expect(() => restarted.mutate({ mutation: { operation: 'revert', sourceId: created.sourceId, backupId: 'create-a' } })).toThrow();
   });
 
-  test('edits preserve all resources, modes, empty directories and previous authoring metadata', () => {
+  test('edits preserve all resources, empty directories and previous authoring metadata', () => {
     const { home, skills } = setup();
     const created = skills.learn(draft({ files: { 'scripts/check.sh': '#!/bin/sh\necho okay\n' } }), 'create-a');
     const original = skills.inspect(created.sourceId);
-    chmodSync(join(original.directory, 'scripts/check.sh'), 0o755);
     mkdirSync(join(original.directory, 'empty'));
     writeFileSync(join(original.directory, 'image.bin'), new Uint8Array([0, 255, 42]));
     const edited = skills.learn(edit(skills, created.sourceId, { instructions: 'Improved complete instructions.', files: { 'references/new.md': 'New support text' } }), 'edit-a');
     expect(edited.operation).toBe('edited');
     expect(readFileSync(join(edited.skill.directory, 'image.bin'))).toEqual(Buffer.from([0, 255, 42]));
-    expect(statSync(join(edited.skill.directory, 'scripts/check.sh')).mode & 0o777).toBe(0o755);
+    expect(readFileSync(join(edited.skill.directory, 'scripts/check.sh'), 'utf8')).toBe('#!/bin/sh\necho okay\n');
     expect(readdirSync(join(edited.skill.directory, 'empty'))).toEqual([]);
     const editedAgain = skills.learn(edit(skills, created.sourceId, { instructions: 'Second complete improvement.' }), 'edit-b');
     expect(() => skills.mutate({ mutation: { operation: 'revert', sourceId: created.sourceId, backupId: 'edit-a' } })).toThrow('no longer available');
@@ -151,7 +151,6 @@ describe('Shard-owned learned skills', () => {
     expect(readFileSync(join(directory, 'SKILL.md'), 'utf8')).toBe(original);
     expect(readFileSync(join(directory, 'scripts/check.sh'), 'utf8')).toContain('hunter2');
     expect(readFileSync(join(created.skill.directory, 'scripts/check.sh'), 'utf8')).not.toContain('hunter2');
-    expect(statSync(join(created.skill.directory, 'scripts/check.sh')).mode & 0o777).toBe(0o755);
     expect(readdirSync(join(created.skill.directory, 'empty'))).toEqual([]);
     expect(readFileSync(join(created.skill.directory, 'image.bin'))).toEqual(Buffer.from([0, 255, 42]));
     expect(() => skills.learn({ ...input, importFrom: { ...input.importFrom!, scope: { kind: 'project', projectId: 'other' } } }, 'scope-b')).toThrow('scope or tier');
@@ -193,5 +192,46 @@ describe('Shard-owned learned skills', () => {
     rmSync(join(created.skill.directory, 'SKILL.md'));
     symlinkSync(external, join(created.skill.directory, 'SKILL.md'));
     expect(() => skills.list()).toThrow('links');
+  });
+
+  testOn('posix', 'edits and trusted imports preserve POSIX executable mode bits', () => {
+    const { home, skills } = setup();
+    const created = skills.learn(draft({ files: { 'scripts/check.sh': '#!/bin/sh\necho okay\n' } }), 'create-mode');
+    chmodSync(join(created.skill.directory, 'scripts/check.sh'), 0o755);
+    const edited = skills.learn(edit(skills, created.sourceId, { instructions: 'Preserve mode bits.' }), 'edit-mode');
+    expect(statSync(join(edited.skill.directory, 'scripts/check.sh')).mode & 0o777).toBe(0o755);
+
+    const directory = join(home, 'owner-skills/mode-procedure');
+    mkdirSync(join(directory, 'scripts'), { recursive: true });
+    const original = '---\nname: mode-procedure\ndescription: Owner procedure\n---\n\nComplete owner instructions.\n';
+    writeFileSync(join(directory, 'SKILL.md'), original);
+    writeFileSync(join(directory, 'scripts/check.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const imported = skills.learn(draft({
+      operation: 'edit', sourceId: 'global:global:mode-procedure', scope: { kind: 'project', projectId: 'project-a' },
+      inspectedSkillMd: redactSkillText(original), importFrom: { directory, skillMd: original, scope: { kind: 'global' } },
+      skillMd: original.replace('Complete owner instructions.', 'Improved instructions.'),
+    }), 'import-mode');
+    expect(statSync(join(imported.skill.directory, 'scripts/check.sh')).mode & 0o777).toBe(0o755);
+  });
+
+  testOn('windows', 'edits and trusted imports commit durably through writable fsync and preserve script bytes on Windows', () => {
+    const { home, skills } = setup();
+    const created = skills.learn(draft({ files: { 'scripts/check.cmd': '@echo off\r\necho okay\r\n' } }), 'create-win');
+    const edited = skills.learn(edit(skills, created.sourceId, { instructions: 'Durable Windows commit.' }), 'edit-win');
+    expect(readFileSync(join(edited.skill.directory, 'scripts/check.cmd'), 'utf8')).toBe('@echo off\r\necho okay\r\n');
+    expect(statSync(join(edited.skill.directory, 'scripts/check.cmd')).isFile()).toBe(true);
+
+    const directory = join(home, 'owner-skills/win-procedure');
+    mkdirSync(join(directory, 'scripts'), { recursive: true });
+    const original = '---\nname: win-procedure\ndescription: Owner procedure\n---\n\nComplete owner instructions.\n';
+    writeFileSync(join(directory, 'SKILL.md'), original);
+    writeFileSync(join(directory, 'scripts/check.cmd'), '@echo off\r\nset password=hunter2\r\n');
+    const imported = skills.learn(draft({
+      operation: 'edit', sourceId: 'global:global:win-procedure', scope: { kind: 'project', projectId: 'project-a' },
+      inspectedSkillMd: redactSkillText(original), importFrom: { directory, skillMd: original, scope: { kind: 'global' } },
+      skillMd: original.replace('Complete owner instructions.', 'Improved Windows instructions.'),
+    }), 'import-win');
+    expect(readFileSync(join(imported.skill.directory, 'scripts/check.cmd'), 'utf8')).not.toContain('hunter2');
+    expect(statSync(join(imported.skill.directory, 'scripts/check.cmd')).isFile()).toBe(true);
   });
 });

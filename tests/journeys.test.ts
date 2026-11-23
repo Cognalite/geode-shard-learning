@@ -168,8 +168,10 @@ test('real reflection, scoped recall, Forget/Undo, fresh evidence and owner skil
     const skillChat = await geode.chats.create('Reusable procedure');
     const release = join(geode.home, 'release-learning-skill');
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-    const command = `${quote(process.execPath)} -e ${quote(`while (!await Bun.file(${JSON.stringify(release)}).exists()) await Bun.sleep(25); console.log("Procedure check succeeded");`)}`;
-    const firstCommand = `${quote(process.execPath)} -e ${quote('console.log("Procedure check succeeded");')}`;
+    const bun = process.execPath.replaceAll('\\', '/');
+    const releasePath = release.replaceAll('\\', '/');
+    const command = `${quote(bun)} -e ${quote(`while (!await Bun.file(${JSON.stringify(releasePath)}).exists()) await Bun.sleep(25); console.log("Procedure check succeeded");`)}`;
+    const firstCommand = `${quote(bun)} -e ${quote('console.log("Procedure check succeeded");')}`;
     await geode.model.script([{ id: 'procedure-check-first', name: 'shell', arguments: { command: firstCommand, waitMs: 30_000 } }], [{ id: 'procedure-check', name: 'shell', arguments: { command, waitMs: 30_000 } }], 'Waiting for procedure check.');
     await geode.chats.send(skillChat, 'Demonstrate the same reusable procedure twice and check its result.');
     const view = await until(() => geode.owner.json<View>(`/api/chats/${skillChat}`), view => view.messages.some(message => message.calls?.some(call => call.id === 'procedure-check')));

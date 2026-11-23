@@ -2,7 +2,7 @@
 format: 3
 name: Learning Loop
 description: Scoped Memory, Lessons, profiles and reversible background learning.
-version: 2.0.0
+version: 2.0.1
 ---
 # Learning
 

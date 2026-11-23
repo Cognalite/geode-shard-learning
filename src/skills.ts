@@ -87,7 +87,14 @@ function walk(directory: string, visit: (path: string, directory: boolean) => vo
 }
 function syncPath(path: string, directory: boolean): void {
   let fd: number | undefined;
-  try { fd = openSync(path, 'r'); fsyncSync(fd); }
+  try {
+    try { fd = openSync(path, directory ? 'r' : 'r+'); }
+    catch (error) {
+      if (directory || (error as NodeJS.ErrnoException).code !== 'EACCES') throw error;
+      fd = openSync(path, 'r');
+    }
+    fsyncSync(fd);
+  }
   catch (error) { if (!directory || !['EINVAL', 'ENOTSUP', 'EPERM', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
