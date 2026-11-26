@@ -44,7 +44,7 @@ defineShard({
       handler: (input, signal) => handlers.tool(input, signal),
     },
     learning_manage: {
-      "description": "Remember, correct, Forget, delete, Undo or promote scoped Learnings (mistake or fact) and profiles. Put mutation fields inside input. Read the current revision before management edits. Use intent manage for an explicit owner request; facts are saved only on explicit owner requests. Automatic writes stay in current scope and honor learning settings and Forget boundaries.",
+      "description": "Remember, correct, Forget, delete, Undo or promote scoped Learnings (mistake or fact) and profiles. Put mutation fields inside input. Read the current revision before management edits. Use intent manage for an explicit owner request; facts are saved only on explicit owner requests. Omit scope to save in this chat's own scope (its project, or Global when it has none); scope project fails in a chat without a project. Automatic writes stay in current scope and honor learning settings and Forget boundaries.",
       "metadata": {
         "readOnly": false,
         "scope": {
