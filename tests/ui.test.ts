@@ -72,7 +72,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
       await route.fulfill({ response, json: state });
     });
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    const cold = page.locator('.learning-node').filter({ hasText: 'Verified repair' });
+    const cold = page.getByRole('button', { name: 'Verified repair, Mistake · Cold', exact: true });
     await cold.getByText('Cold', { exact: true }).waitFor();
     await cold.click();
     await detail.getByText('Cold: kept and searchable, but no longer recalled automatically.', { exact: true }).waitFor();
