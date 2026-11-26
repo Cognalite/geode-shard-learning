@@ -50,5 +50,5 @@ export default function LearningSettings({ active = true }: { active?: boolean }
       </select></SettingRow>}
     </div>;
   };
-  return <SettingList>{error && <p className="settings-error" role="alert">{error}</p>}{feature('selfImprovement', 'Self-improvement', 'Learn useful memories, lessons and skills from completed work.', 'When off, automatic learning stops. Existing memories, lessons and skills stay available.')}{feature('personalization', 'Personalization', 'Learn and apply practical preferences and patterns from your work.', 'When off, profile learning and applying stop. Your saved profile is kept.')}</SettingList>;
+  return <SettingList>{error && <p className="settings-error" role="alert">{error}</p>}{feature('selfImprovement', 'Self-improvement', 'Learn from mistakes and verified fixes, and write moderated skills from completed work.', 'When off, automatic learning stops. Saved learnings and skills stay available.')}{feature('personalization', 'Personalization', 'Learn and apply your preferences, habits, goals and working patterns.', 'When off, profile learning and applying stop. Your saved profile is kept.')}</SettingList>;
 }

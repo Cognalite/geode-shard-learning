@@ -3,15 +3,16 @@ import { monotonicNow } from '@geode/shard-sdk/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Draft, Entry, EntryKind, EventStatus, LearningEvent, LearningSettings, LessonTitle, MutationInput, MutationResult, Revision, SettingsPatch, Source } from './types';
+import type { Draft, Entry, EntryKind, EventStatus, LearningEvent, LearningKind, LearningSettings, LearningTitle, MutationInput, MutationResult, Revision, SettingsPatch, Source } from './types';
 
 export * from './types';
 
 const FADE_AFTER = 60 * 24 * 60 * 60_000;
-const kinds = ['memory', 'profile', 'lesson'];
-const profileKinds = ['preference', 'habit', 'goal', 'pattern', 'personal-detail'];
+const kinds = ['learning', 'profile'];
+const learningKinds = ['mistake', 'fact'];
+const profileKinds = ['preference', 'habit', 'goal', 'pattern'];
 const operations = ['create', 'update', 'delete', 'forget', 'undo', 'promote'];
-const draftKeys = ['kind', 'title', 'content', 'confidence', 'profileKind', 'tags'] as const;
+const draftKeys = ['kind', 'learningKind', 'title', 'content', 'confidence', 'profileKind', 'tags'] as const;
 const inputKeys = [...draftKeys, 'operation', 'id', 'expectedRevision', 'targetRevision', 'actionId'];
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const normalize = (value: string) => value.trim().replace(/\s+/gu, ' ');
@@ -59,6 +60,7 @@ export function validateMutation(value: unknown): MutationInput {
   if (input.content !== undefined) input.content = text(input.content, 'Content', 16_000);
   if (input.confidence !== undefined && !['verified', 'tentative'].includes(input.confidence)) invalid('Confidence is invalid');
   if (input.profileKind !== undefined && !profileKinds.includes(input.profileKind)) invalid('Profile kind is invalid');
+  if (input.learningKind !== undefined && !learningKinds.includes(input.learningKind)) invalid('Learning kind is invalid');
   if (input.tags !== undefined) {
     if (!Array.isArray(input.tags) || input.tags.length > 24) invalid('Tags must contain at most 24 strings');
     input.tags = [...new Set(input.tags.map(tag => text(tag, 'Tag', 64)))];
@@ -67,11 +69,13 @@ export function validateMutation(value: unknown): MutationInput {
   if (input.operation === 'create') {
     if (input.id || input.expectedRevision !== undefined || input.targetRevision !== undefined || !input.kind || !input.title || !input.content || !input.confidence) invalid('Create needs kind, title, content and confidence');
     if ((input.kind === 'profile') !== (input.profileKind !== undefined)) invalid('Profile kind must match the entry kind');
+    if ((input.kind === 'learning') !== (input.learningKind !== undefined)) invalid('Learning kind must match the entry kind');
   } else {
     if (!input.id || input.expectedRevision === undefined) invalid('Mutation needs id and expectedRevision');
     if (input.operation === 'update' ? !hasDraft || input.targetRevision !== undefined : hasDraft) invalid('Mutation fields do not match the operation');
     if (input.operation !== 'undo' && input.targetRevision !== undefined) invalid('Only undo accepts targetRevision');
     if (input.kind !== undefined && input.kind !== 'profile' && input.profileKind !== undefined) invalid('Profile kind must match the entry kind');
+    if (input.kind !== undefined && input.kind !== 'learning' && input.learningKind !== undefined) invalid('Learning kind must match the entry kind');
   }
   return input;
 }
@@ -86,7 +90,8 @@ export class LearningStore {
 
   constructor(directory: string, options: { now?: () => number; monotonic?: () => number } = {}) {
     mkdirSync(directory, { recursive: true });
-    this.db = new Database(join(directory, 'learning.sqlite'), { create: true, strict: true });
+    // Clean break: the pre-refocus learning.sqlite is never read, so legacy rows and jobs cannot reach this code.
+    this.db = new Database(join(directory, 'learning-v3.sqlite'), { create: true, strict: true });
     this.#now = options.now ?? Date.now;
     this.#monotonic = options.monotonic ?? monotonicNow;
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
@@ -96,8 +101,9 @@ export class LearningStore {
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, scope TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS suppressions (scope TEXT NOT NULL, chat_id TEXT NOT NULL, through_seq INTEGER NOT NULL, PRIMARY KEY(scope,chat_id));
       CREATE TABLE IF NOT EXISTS observations (chat_id TEXT PRIMARY KEY, through_seq INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS lesson_candidates (scope TEXT NOT NULL, topic TEXT NOT NULL, chat_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,topic,chat_id));
-      CREATE TABLE IF NOT EXISTS lesson_chats (chat_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS learning_candidates (scope TEXT NOT NULL, topic TEXT NOT NULL, chat_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,topic,chat_id));
+      CREATE TABLE IF NOT EXISTS learning_chats (chat_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS skill_candidates (scope TEXT NOT NULL, topic TEXT NOT NULL, chat_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,topic,chat_id));
       CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, request TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS learning_settings (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
       DROP TABLE IF EXISTS learning_settings_history;
@@ -160,11 +166,14 @@ export class LearningStore {
     return entry && (scope === undefined || entry.scope === scope) ? entry : undefined;
   }
 
-  readLesson(entryId: string, scopes: string[]): Entry | undefined {
+  /** A full-body read is use: it refreshes recency and splays a faded learning back to active. */
+  readLearning(entryId: string, scopes: string[]): Entry | undefined {
     const entry = this.get(entryId);
-    if (!entry || entry.kind !== 'lesson' || !scopes.includes(entry.scope) || !['active', 'faded'].includes(entry.state)) return undefined;
-    this.#touch(entry);
-    return entry;
+    if (!entry || entry.kind !== 'learning' || !scopes.includes(entry.scope) || !['active', 'faded'].includes(entry.state)) return undefined;
+    if (entry.state === 'active') { this.#touch(entry); return entry; }
+    const now = this.#now(), next: Entry = { ...entry, state: 'active', revision: entry.revision + 1, updatedAt: now, lastUsedAt: now };
+    this.db.transaction(() => this.#save(next, 'reactivated')).immediate();
+    return next;
   }
 
   revisions(entryId: string, scope: string): Revision[] {
@@ -191,9 +200,9 @@ export class LearningStore {
     return row.through_seq ?? -1;
   }
 
-  pendingLessons(scope: string): { title: string; chatIds: string[] }[] {
+  pendingLearnings(scope: string): { title: string; chatIds: string[] }[] {
     scopeId(scope);
-    const candidates = (this.db.query('SELECT data FROM lesson_candidates WHERE scope=?').all(scope) as DataRow[]).map(row => JSON.parse(row.data) as Candidate).filter(item => !this.#suppressed(scope, item.source));
+    const candidates = (this.db.query('SELECT data FROM learning_candidates WHERE scope=?').all(scope) as DataRow[]).map(row => JSON.parse(row.data) as Candidate).filter(item => !this.#suppressed(scope, item.source));
     const grouped = new Map<string, { title: string; chatIds: string[] }>();
     for (const candidate of candidates) {
       const key = topic(candidate.draft.title);
@@ -252,34 +261,36 @@ export class LearningStore {
   search(scopes: string[], query: string, options: { personalization?: boolean; defaultsThrough?: number } = {}): Entry[] {
     scopes.forEach(scopeId);
     const queryTerms = terms(query);
-    const scored = this.list().filter(entry => scopes.includes(entry.scope) && (entry.kind === 'memory' || entry.kind === 'profile') && (entry.kind !== 'profile' || (options.personalization ?? this.settings().personalization.enabled)))
+    if (!(options.personalization ?? this.settings().personalization.enabled)) return [];
+    const scored = this.list().filter(entry => scopes.includes(entry.scope) && entry.kind === 'profile')
       .map(entry => ({ entry, score: this.#score(`${entry.title} ${entry.content} ${(entry.tags ?? []).join(' ')}`, queryTerms) }));
-    const isDefault = (entry: Entry) => entry.kind === 'profile' && ['preference', 'habit', 'goal'].includes(entry.profileKind ?? '') && entry.trust !== 'untrusted';
+    const isDefault = (entry: Entry) => ['preference', 'habit', 'goal'].includes(entry.profileKind ?? '') && entry.trust !== 'untrusted';
     const compare = (a: typeof scored[number], b: typeof scored[number]) => b.score - a.score || b.entry.updatedAt - a.entry.updatedAt;
     const defaults = scored.filter(({ entry, score }) => isDefault(entry) && (entry.updatedAt <= (options.defaultsThrough ?? Infinity) || score >= 2)).sort(compare).slice(0, 8);
     const relevant = scored.filter(({ entry, score }) => !isDefault(entry) && score >= 2).sort(compare);
     const result: Entry[] = [];
-    let used = 0, profileUsed = 0;
+    let used = 0;
     for (const { entry } of [...defaults, ...relevant]) {
-      if (result.length >= 24 || used >= 9_000) break;
-      const room = Math.min(entry.kind === 'profile' ? Math.min(700, 2_400 - profileUsed) : 2_200, 9_000 - used - entry.title.length);
-      if (room <= 0) continue;
-      const content = entry.content.slice(0, room);
+      if (result.length >= 24 || used >= 2_400) break;
+      const content = entry.content.slice(0, Math.min(700, 2_400 - used));
       result.push({ ...entry, content, truncated: content.length < entry.content.length, sources: entry.sources.slice(-3) });
-      used += entry.title.length + content.length;
-      if (entry.kind === 'profile') profileUsed += content.length;
+      used += content.length;
     }
     return result;
   }
 
-  lessons(scopes: string[], query: string): LessonTitle[] {
+  /** Titles only and never a use: listing does not refresh lastUsedAt. An empty query lists all titles only with `browse`. */
+  learnings(scopes: string[], query: string, options: { learningKind?: LearningKind; faded?: boolean; browse?: boolean; limit?: number } = {}): LearningTitle[] {
     scopes.forEach(scopeId);
     const queryTerms = terms(query);
-    if (!queryTerms.length) return [];
-    return this.list().filter(entry => entry.kind === 'lesson' && scopes.includes(entry.scope))
+    if (!queryTerms.length && !options.browse) return [];
+    const recency = (entry: Entry) => entry.lastUsedAt ?? entry.updatedAt;
+    return this.list(undefined, true).filter(entry => entry.kind === 'learning' && scopes.includes(entry.scope) && (entry.state === 'active' || (options.faded && entry.state === 'faded')) && (!options.learningKind || entry.learningKind === options.learningKind))
       .map(entry => ({ entry, score: this.#score(`${entry.title} ${(entry.tags ?? []).join(' ')}`, queryTerms) }))
-      .filter(item => item.score > 0).sort((a, b) => b.score - a.score || b.entry.updatedAt - a.entry.updatedAt).slice(0, 8)
-      .map(({ entry }) => { this.#touch(entry); return { id: entry.id, scope: entry.scope, title: entry.title, revision: entry.revision, ...(entry.trust ? { trust: entry.trust } : {}) }; });
+      .filter(item => !queryTerms.length || item.score > 0)
+      .sort((a, b) => Number(b.entry.state === 'active') - Number(a.entry.state === 'active') || b.score - a.score || recency(b.entry) - recency(a.entry))
+      .slice(0, options.limit ?? 8)
+      .map(({ entry }) => ({ id: entry.id, scope: entry.scope, title: entry.title, revision: entry.revision, state: entry.state, learningKind: entry.learningKind!, ...(entry.trust ? { trust: entry.trust } : {}) }));
   }
 
   #entry(entryId: string): Entry | undefined {
@@ -302,7 +313,8 @@ export class LearningStore {
     }
     if (input.operation === 'create') {
       delete input.id; delete input.expectedRevision;
-      input.kind ??= 'memory';
+      input.kind ??= 'learning';
+      if (input.kind === 'learning') input.learningKind ??= 'mistake';
       if (!['verified', 'tentative'].includes(String(input.confidence))) input.confidence = 'tentative';
     }
     if (input.title !== undefined || input.operation === 'create') {
@@ -315,7 +327,8 @@ export class LearningStore {
       input.tags = Array.isArray(tags) ? [...new Set(tags.filter((tag): tag is string => typeof tag === 'string').map(tag => tag.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 64)).filter(Boolean))].slice(0, 24) : [];
     }
     if ((input.kind ?? existing?.kind) !== 'profile') delete input.profileKind;
-    else if (!profileKinds.includes(String(input.profileKind ?? existing?.profileKind))) input.profileKind = 'personal-detail';
+    else if (!profileKinds.includes(String(input.profileKind ?? existing?.profileKind))) invalid('Profile kind is invalid');
+    if ((input.kind ?? existing?.kind) !== 'learning') delete input.learningKind;
     delete input.targetRevision;
     return validateMutation(input);
   }
@@ -329,6 +342,9 @@ export class LearningStore {
     if (draft.kind === 'profile' && !draft.profileKind) invalid('Profile entries need a profile kind');
     if (draft.kind !== 'profile' && input.profileKind !== undefined) invalid('Profile kind must match the entry kind');
     if (draft.kind !== 'profile') delete draft.profileKind;
+    if (draft.kind === 'learning' && !draft.learningKind) invalid('Learnings need a learning kind');
+    if (draft.kind !== 'learning' && input.learningKind !== undefined) invalid('Learning kind must match the entry kind');
+    if (draft.kind !== 'learning') delete draft.learningKind;
     draft.title = redactText(draft.title); draft.content = redactText(draft.content);
     if (draft.tags) draft.tags = draft.tags.map(redactText);
     return draft;
@@ -346,26 +362,27 @@ export class LearningStore {
       const blocked = this.#automaticBlocked(scope, draft?.kind, current?.kind, source);
       if (blocked) return blocked;
       if (current && current.kind !== draft!.kind) throw new LearningError('Automatic learning may update only its own kind', 403, 'knowledge_operation_denied');
-      if (draft!.kind !== 'lesson') {
-        const duplicate = this.list(scope).find(entry => entry.id !== current?.id && entry.kind !== 'lesson' && normalize(entry.content) === normalize(draft!.content));
+      if ([draft!, current].some(entry => entry?.kind === 'learning' && entry.learningKind !== 'mistake')) throw new LearningError('Facts are saved only on an explicit owner request', 403, 'knowledge_operation_denied');
+      if (draft!.kind === 'profile') {
+        const duplicate = this.list(scope).find(entry => entry.id !== current?.id && entry.kind === 'profile' && normalize(entry.content) === normalize(draft!.content));
         if (duplicate) return { status: 'unchanged', entry: duplicate };
       } else if (input.operation === 'create') {
-        const sameTopic = this.list(scope, true).find(entry => entry.kind === 'lesson' && ['active', 'faded'].includes(entry.state) && topic(entry.title) === topic(draft!.title));
+        const sameTopic = this.list(scope, true).find(entry => entry.kind === 'learning' && entry.learningKind === 'mistake' && ['active', 'faded'].includes(entry.state) && topic(entry.title) === topic(draft!.title));
         if (sameTopic) return this.#mutate(scope, { ...input, operation: 'update', id: sameTopic.id, expectedRevision: sameTopic.revision }, source, automatic);
       }
     }
     const now = this.#now();
     let sources = current?.sources ?? [];
     if (source && !sources.some(item => JSON.stringify(item) === JSON.stringify(source))) sources = [...sources, structuredClone(source)];
-    if (automatic && draft?.kind === 'lesson' && input.operation === 'create') {
-      const lessonTopic = topic(draft.title);
-      const prior = (this.db.query('SELECT data FROM lesson_candidates WHERE scope=? AND topic=?').all(scope, lessonTopic) as DataRow[]).map(row => JSON.parse(row.data) as Candidate).filter(item => !this.#suppressed(scope, item.source));
-      this.db.query('INSERT INTO lesson_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?) ON CONFLICT(scope,topic,chat_id) DO UPDATE SET data=excluded.data').run(scope, lessonTopic, source!.chatId, JSON.stringify({ draft, source }));
-      if (!prior.some(item => item.source.chatId !== source!.chatId) && !source!.verifiedFix) return { status: 'candidate', reason: 'lesson_evidence' };
-      if (this.db.query('SELECT 1 FROM lesson_chats WHERE chat_id=?').get(source!.chatId)) return { status: 'candidate', reason: 'lesson_limit' };
-      this.db.query('INSERT INTO lesson_chats(chat_id) VALUES(?)').run(source!.chatId);
+    if (automatic && draft?.kind === 'learning' && input.operation === 'create') {
+      const learningTopic = topic(draft.title);
+      const prior = (this.db.query('SELECT data FROM learning_candidates WHERE scope=? AND topic=?').all(scope, learningTopic) as DataRow[]).map(row => JSON.parse(row.data) as Candidate).filter(item => !this.#suppressed(scope, item.source));
+      this.db.query('INSERT INTO learning_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?) ON CONFLICT(scope,topic,chat_id) DO UPDATE SET data=excluded.data').run(scope, learningTopic, source!.chatId, JSON.stringify({ draft, source }));
+      if (!prior.some(item => item.source.chatId !== source!.chatId) && !source!.verifiedFix) return { status: 'candidate', reason: 'learning_evidence' };
+      if (this.db.query('SELECT 1 FROM learning_chats WHERE chat_id=?').get(source!.chatId)) return { status: 'candidate', reason: 'learning_limit' };
+      this.db.query('INSERT INTO learning_chats(chat_id) VALUES(?)').run(source!.chatId);
       sources = [...prior.map(item => item.source).filter(item => item.chatId !== source!.chatId), source!];
-      this.db.query('DELETE FROM lesson_candidates WHERE scope=? AND topic=?').run(scope, lessonTopic);
+      this.db.query('DELETE FROM learning_candidates WHERE scope=? AND topic=?').run(scope, learningTopic);
     }
     let next: Entry;
     let status: EventStatus;
@@ -382,6 +399,7 @@ export class LearningStore {
       if (automatic && same && (!source?.trust || current!.trust === 'untrusted')) return { status: 'unchanged', entry: current };
       next = { ...current!, ...draft!, sources, state: 'active', revision: current!.revision + 1, updatedAt: now };
       if (draft!.kind !== 'profile') delete next.profileKind;
+      if (draft!.kind !== 'learning') delete next.learningKind;
       status = 'updated';
     } else if (input.operation === 'forget' || input.operation === 'delete') {
       this.#forget(current!);
@@ -395,7 +413,7 @@ export class LearningStore {
       status = 'restored';
     }
     if (current?.trust === 'untrusted' || next.sources.some(item => item.trust === 'untrusted')) next.trust = 'untrusted';
-    if (next.kind === 'lesson' && next.state === 'active') next.lastUsedAt = now;
+    if (next.kind === 'learning' && next.state === 'active') next.lastUsedAt = now;
     const event = this.#save(next, status, source);
     return { status: 'applied', entry: next, event };
   }
@@ -431,11 +449,11 @@ export class LearningStore {
 
   #forget(entry: Entry): void {
     const sources = [...entry.sources, ...this.revisions(entry.id, entry.scope).flatMap(item => item.snapshot.sources)];
-    if (entry.kind === 'lesson') {
-      const lessonTopic = topic(entry.title);
-      const candidates = this.db.query('SELECT data FROM lesson_candidates WHERE scope=? AND topic=?').all(entry.scope, lessonTopic) as DataRow[];
+    if (entry.kind === 'learning') {
+      const learningTopic = topic(entry.title);
+      const candidates = this.db.query('SELECT data FROM learning_candidates WHERE scope=? AND topic=?').all(entry.scope, learningTopic) as DataRow[];
       sources.push(...candidates.map(row => (JSON.parse(row.data) as Candidate).source));
-      this.db.query('DELETE FROM lesson_candidates WHERE scope=? AND topic=?').run(entry.scope, lessonTopic);
+      this.db.query('DELETE FROM learning_candidates WHERE scope=? AND topic=?').run(entry.scope, learningTopic);
     }
     const cutoffs = new Map<string, number>();
     for (const source of sources) cutoffs.set(source.chatId, Math.max(cutoffs.get(source.chatId) ?? -1, source.through));
@@ -460,7 +478,7 @@ export class LearningStore {
       const rows = this.db.query("SELECT data FROM entries WHERE state='active'").all() as DataRow[];
       for (const row of rows) {
         const entry = JSON.parse(row.data) as Entry;
-        if (entry.kind !== 'lesson' || (entry.lastUsedAt ?? entry.updatedAt) > now - FADE_AFTER) continue;
+        if (entry.kind !== 'learning' || entry.learningKind !== 'mistake' || (entry.lastUsedAt ?? entry.updatedAt) > now - FADE_AFTER) continue;
         this.#save({ ...entry, state: 'faded', revision: entry.revision + 1, updatedAt: now }, 'faded');
       }
     }).immediate();

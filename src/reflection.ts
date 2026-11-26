@@ -4,7 +4,7 @@ import type { ChatViewMessage, LifecycleEvent, Selection, ShardContext } from '@
 import type { LearningStore } from './storage';
 import type { Source, MutationInput } from './types';
 import type { LearnedSkills } from './skills';
-import { excluded, onlyPleasantries, redact, reflectionGuidance, scopeOf, sourceTarget } from './policy';
+import { excluded, externalTool, onlyPleasantries, redact, reflectionGuidance, scopeOf, sourceTarget } from './policy';
 
 type Boundary = Extract<LifecycleEvent, {type:'run.outcome'|'compaction.committed'}>;
 type Feature = 'selfImprovement'|'personalization';
@@ -70,24 +70,32 @@ export class Reflection {
       try {const outcome=JSON.parse(result.text);return outcome.status==='exited'&&typeof outcome.exitCode==='number'&&outcome.exitCode!==0;}catch{return false;}
     }));
     const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)&&/(?:^|__)(?:shell|process|module_check|module_ui_check|browser_run)$/.test(calls.get(result.callId)?.name??'')));
+    const shardChat=!!(event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest), external=messages.some(message=>message.calls?.some(call=>externalTool(call.name)));
     const source:Source={chatId:event.chat.id,sourceTarget:sourceTarget(event.chat),chatTitle:event.chat.title,runId:event.runId,messageIds:messages.map(message=>message.id),from:Math.min(...messages.map(message=>message.seq)),through,capturedAt:event.at,
-      trust:event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest || messages.some(message=>message.results?.length)?'untrusted':undefined,
+      trust:shardChat || external?'untrusted':undefined,
       successfulTools:success.length>0,verifiedFix:failure&&fix?{failureMessageId:failure.id,fixMessageId:fix.id}:undefined,outcome:event.type==='run.outcome'?event.outcome:'checkpoint'};
+    // Profiles are grounded in owner turns only, so local tool runs cannot taint them and tool output never reaches their prompt.
+    const users=messages.filter(message=>message.role==='user');
+    const personal:Source={...source,messageIds:users.map(message=>message.id),trust:shardChat?'untrusted':undefined};
     const selection=event.run?.effective??await this.selection(event.chat.id);
     // Bound provider context after computing source gates over the complete permitted range.
-    const bounded:ChatViewMessage[]=[]; let remaining=60_000;
-    for(const message of [...messages].reverse()) {
-      const value={...message,text:message.text.slice(0,4_000),reasoning:undefined,calls:message.calls?.map(call=>({...call,arguments:{}})),results:message.results?.map(result=>({...result,text:result.text.slice(0,2_000)}))};
-      const encoded=JSON.stringify(value,(_key,item)=>typeof item==='string'?redact(item):item); if(encoded.length>remaining) break;
-      bounded.unshift(JSON.parse(encoded)); remaining-=encoded.length;
-    }
+    const bound=(list:ChatViewMessage[],tools:boolean)=>{
+      const bounded:ChatViewMessage[]=[]; let remaining=60_000;
+      for(const message of [...list].reverse()) {
+        const value={...message,text:message.text.slice(0,4_000),reasoning:undefined,calls:tools?message.calls?.map(call=>({...call,arguments:{}})):undefined,results:tools?message.results?.map(result=>({...result,text:result.text.slice(0,2_000)})):undefined};
+        const encoded=JSON.stringify(value,(_key,item)=>typeof item==='string'?redact(item):item); if(encoded.length>remaining) break;
+        bounded.unshift(JSON.parse(encoded)); remaining-=encoded.length;
+      }
+      return bounded;
+    };
     for(const feature of ['selfImprovement','personalization'] as const) {
-      const settings=capturedSettings[feature]; if(!settings.enabled) continue;
+      const settings=capturedSettings[feature]; if(!settings.enabled || feature==='personalization'&&!users.length) continue;
       const boundary=event.type==='compaction.committed'?`checkpoint:${event.through}`:`${event.outcome}:${through}:${event.run.modelTurns??0}`;
       const id=`${event.runId}:${boundary}:${feature}`;
       if(this.store.db.query('SELECT 1 FROM reflection_jobs WHERE id=?').get(id)) continue;
       const job:Job={id,feature,scope,chatId:event.chat.id,rootChatId:event.chat.worker?.rootChatId??event.chat.id,historyEpoch:page.chat.historyEpoch,
-        selection:(settings.selection??selection) as Selection,source,outcome:source.outcome!,status:'queued',messages:bounded,next:0,applied:0,skipped:[]};
+        selection:(settings.selection??selection) as Selection,source:feature==='personalization'?personal:source,outcome:source.outcome!,status:'queued',
+        messages:feature==='personalization'?bound(external?users:messages,false):bound(messages,true),next:0,applied:0,skipped:[]};
       this.save(job);
     }
     this.kick();
@@ -134,7 +142,7 @@ export class Reflection {
         }
       } catch { /* Reflection can still learn scoped facts when package inspection is unavailable. */ }
       const prompt=redact(JSON.stringify({feature:job.feature,outcome:job.outcome,source:job.source,
-        existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLessonTopics:this.store.pendingLessons(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
+        existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLearningTopics:this.store.pendingLearnings(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
       const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},signal);
       if(reply.truncated) throw new Error('Reflection response was truncated');
       const text=reply.text.trim().replace(/^```(?:json)?\s*|\s*```$/g,'');
@@ -153,14 +161,15 @@ export class Reflection {
       const action=job.actions![job.next], actionId=`${job.id}:${job.next}`;
       try {
         if(!action || typeof action!=='object') throw new Error('Invalid reflection action');
-        if(action.type==='memory') {
+        if(action.type==='entry') {
           const input=action.input as MutationInput;
           if(!input || !['create','update'].includes(input.operation)) throw new Error('Automatic changes only create or update');
-          const kind=input.id?this.store.get(input.id,job.scope)?.kind??input.kind:input.kind;
-          if(input.kind && (job.feature==='personalization'?input.kind!=='profile':!['memory','lesson'].includes(input.kind)))throw new Error('This learning feature does not own that kind');
-          if(job.feature==='personalization'?kind!=='profile':!['memory','lesson'].includes(kind??'')) throw new Error('This learning feature does not own that kind');
+          const existing=input.id?this.store.get(input.id,job.scope):undefined, kind=existing?.kind??input.kind??(input.operation==='create'?'learning':undefined);
+          const owned=job.feature==='personalization'?'profile':'learning';
+          if(input.kind && input.kind!==owned || kind!==owned) throw new Error('This learning feature does not own that kind');
+          if(kind==='learning' && (input.learningKind??existing?.learningKind??'mistake')!=='mistake') throw new Error('Self-improvement never saves facts');
           if(/\b(?:progress|status) (?:report|update|so far)\b|\bwaiting for the owner\b|\bnot yet kept\b/i.test(input.content??'')) throw new Error('Task progress is not durable knowledge');
-          if(kind==='lesson' && /\b(?:geode|shards?|module_[a-z_]+|call_tool)\b/i.test(`${input.title} ${input.content}`)) {
+          if(kind==='learning' && /\b(?:geode|shards?|module_[a-z_]+|call_tool)\b/i.test(`${input.title} ${input.content}`)) {
             await this.context.services.call('docs-gaps','report',{chatId:job.chatId,title:input.title,content:input.content},signal);
           } else {
             const result=this.store.mutate(job.scope,{...input,actionId},job.source,{automatic:true});
@@ -178,9 +187,24 @@ export class Reflection {
           const importFrom=inspected?.directory&&inspected.scope&&!inspected.sourceId.startsWith('shard:learning:')?{directory:inspected.directory,scope:inspected.scope,skillMd:readFileSync(join(inspected.directory,'SKILL.md'),'utf8')}:undefined;
           const creating=action.input?.operation!=='edit'||!!importFrom||job.scope!=='global'&&inspected?.scope?.kind==='global';
           const prior=this.store.db.query('SELECT action_id FROM learned_roots WHERE chat_id=?').get(job.rootChatId) as {action_id:string}|null;
-          if(creating&&action.tier==='global'&&prior&&prior.action_id!==actionId)throw new Error('This chat already created a global skill');
+          const replay=prior?.action_id===actionId;
+          if(creating&&action.tier==='global'&&prior&&!replay)throw new Error('This chat already created a global skill');
+          const topic=String(/^name:[ \t]*["']?([^"'\r\n]+)/m.exec(action.input?.skillMd??'')?.[1]??action.input?.name??'').trim().toLowerCase();
+          if(creating&&action.tier==='global'&&!replay) {
+            const scope=job.scope==='global'?{kind:'global'}:{kind:'project',projectId:job.scope.slice(8)};
+            if(this.skills.list().filter(skill=>JSON.stringify(skill.scope)===JSON.stringify(scope)).length>=8) throw new Error('This scope already has 8 self-written skills; only edits are allowed');
+            if(action.input?.operation!=='edit') {
+              if(!topic) throw new Error('A new skill needs a name');
+              this.store.db.query('INSERT OR IGNORE INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run(job.scope,topic,job.rootChatId,JSON.stringify({actionId}));
+              const chats=(this.store.db.query('SELECT COUNT(*) AS count FROM skill_candidates WHERE scope=? AND topic=?').get(job.scope,topic) as {count:number}).count;
+              if(chats<3) throw new Error(`Skill candidate recorded (${chats} of 3 chats)`);
+            }
+          }
           this.skills.learn({...action.input,tier:action.tier,scope:job.scope==='global'?'global':{kind:'project',projectId:job.scope.slice(8)},chatId:job.rootChatId,inspectedSkillMd:inspected?.skillMd,importFrom,beforeCommit:()=>this.guard(job)},actionId);
-          if(creating && action.tier==='global') this.store.db.query('INSERT OR IGNORE INTO learned_roots VALUES (?,?)').run(job.rootChatId,actionId);
+          if(creating && action.tier==='global') {
+            this.store.db.query('INSERT OR IGNORE INTO learned_roots VALUES (?,?)').run(job.rootChatId,actionId);
+            this.store.db.query('DELETE FROM skill_candidates WHERE scope=? AND topic=?').run(job.scope,topic);
+          }
         } else throw new Error('Unsupported reflection action');
       } catch(error) { job.skipped.push(redact(error instanceof Error?error.message:String(error)).slice(0,300)); }
       this.save({...job,next:job.next+1});

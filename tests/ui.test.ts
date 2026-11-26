@@ -18,36 +18,56 @@ test('Learning page edits, forgets and restores entries and saves independent se
   };
   try {
     await post('/settings', { selfImprovement: { enabled: false }, personalization: { enabled: true } });
-    for (const [kind, title] of [['memory', 'Owner memory'], ['lesson', 'Verified repair'], ['profile', 'Preferred explanation style']] as const) {
-      await post('/mutate', { operation: 'create', scope: 'global', kind, title, content: `${title} content`, confidence: 'verified', ...(kind === 'profile' ? { profileKind: 'preference' } : {}) });
+    for (const [kind, title] of [['fact', 'Owner fact'], ['mistake', 'Verified repair'], ['profile', 'Preferred explanation style']] as const) {
+      await post('/mutate', { operation: 'create', scope: 'global', title, content: `${title} content`, confidence: 'verified', ...(kind === 'profile' ? { kind, profileKind: 'preference' } : { kind: 'learning', learningKind: kind }) });
     }
     const page = await fixture.render({ viewport: { width: 1440, height: 900 } });
     await page.getByRole('button', { name: 'Learning', exact: true }).click();
     await page.getByRole('heading', { name: 'Learning', exact: true }).waitFor();
-    await page.locator('.learning-node').filter({ hasText: 'Owner memory' }).first().click();
+    await page.locator('.learning-node').first().waitFor();
+    expect(await page.locator('.learning-lane-label').allTextContents()).toEqual(['Profile', 'Learnings', 'Activity']);
+    expect(await page.locator('.learning-node').filter({ hasText: 'Verified repair' }).getByText('Mistake', { exact: true }).count()).toBe(1);
+    await page.getByRole('button', { name: 'Save learning', exact: true }).click();
+    const form = page.locator('.learning-detail');
+    await form.getByRole('heading', { name: 'Save learning', exact: true }).waitFor();
+    const kind = form.getByLabel('Kind', { exact: true });
+    expect(await kind.inputValue()).toBe('fact');
+    expect(await kind.locator('option').allTextContents()).toEqual(['Learning — Mistake', 'Learning — Fact', 'Profile']);
+    await kind.selectOption('profile');
+    expect(await form.getByLabel('Profile kind', { exact: true }).locator('option').allTextContents()).toEqual(['preference', 'habit', 'goal', 'pattern']);
+    await kind.selectOption('mistake');
+    expect(await form.getByLabel('Profile kind', { exact: true }).count()).toBe(0);
+    await form.getByLabel('Title', { exact: true }).fill('Saved from the page');
+    await form.getByLabel('Content', { exact: true }).fill('Owner-saved mistake');
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('.learning-node').filter({ hasText: 'Saved from the page' }).getByText('Mistake', { exact: true }).waitFor();
+    const created = (await (await fixture.route('learning', '/state')).json()).entries.find((entry: { title: string }) => entry.title === 'Saved from the page');
+    expect(created).toMatchObject({ kind: 'learning', learningKind: 'mistake', state: 'active' });
+    await page.locator('.learning-node').filter({ hasText: 'Owner fact' }).first().click();
     const detail = page.locator('.learning-detail');
     await detail.getByRole('button', { name: 'Edit', exact: true }).click();
     await detail.getByLabel('Content', { exact: true }).fill('Stale local draft');
     const before = await (await fixture.route('learning', '/state')).json();
-    const memory = before.entries.find((entry: { title: string }) => entry.title === 'Owner memory');
-    await post('/mutate', { operation: 'update', scope: 'global', id: memory.id, expectedRevision: memory.revision, content: 'Concurrent owner edit' });
+    const fact = before.entries.find((entry: { title: string }) => entry.title === 'Owner fact');
+    await post('/mutate', { operation: 'update', scope: 'global', id: fact.id, expectedRevision: fact.revision, content: 'Concurrent owner edit' });
     await detail.getByRole('button', { name: 'Save', exact: true }).click();
     await detail.getByRole('alert').first().waitFor();
     expect(await detail.getByLabel('Content', { exact: true }).inputValue()).toBe('Stale local draft');
     await detail.getByRole('button', { name: 'Cancel', exact: true }).click();
     await detail.getByText('Concurrent owner edit', { exact: true }).waitFor();
     await detail.getByRole('button', { name: 'Edit', exact: true }).click();
-    await detail.getByLabel('Content', { exact: true }).fill('Edited owner memory');
+    await detail.getByLabel('Content', { exact: true }).fill('Edited owner fact');
     await detail.getByRole('button', { name: 'Save', exact: true }).click();
-    await detail.getByText('Edited owner memory', { exact: true }).waitFor();
+    await detail.getByText('Edited owner fact', { exact: true }).waitFor();
     await detail.getByRole('button', { name: 'Forget', exact: true }).click();
-    await detail.getByText('Memory · forgotten', { exact: true }).waitFor();
+    await detail.locator('.learning-kicker').getByText('forgotten', { exact: true }).waitFor();
+    expect(await detail.locator('.learning-kicker').getByText('Fact', { exact: true }).count()).toBe(1);
     await detail.getByRole('button', { name: 'Undo last change', exact: true }).click();
     await detail.getByRole('button', { name: 'Edit', exact: true }).waitFor();
     for (const width of [1440, 768, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-      const save = page.getByRole('button', { name: 'Save memory', exact: true });
+      const save = page.getByRole('button', { name: 'Save learning', exact: true });
       expect(await save.isVisible()).toBe(true);
       await page.screenshot({ path: join(output, `learning-page-${width}.png`), animations: 'disabled' });
       const body = page.locator('.learning-page-body');
@@ -75,7 +95,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
     const state = await (await fixture.route('learning', '/state')).json();
     expect(state.settings.selfImprovement.enabled).toBe(true);
     expect(state.settings.personalization.enabled).toBe(true);
-    expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner memory')).toMatchObject({ content: 'Edited owner memory', state: 'active' });
+    expect(state.entries.find((entry: { title: string }) => entry.title === 'Owner fact')).toMatchObject({ content: 'Edited owner fact', state: 'active' });
     for (const width of [1440, 768, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       expect(await settings.evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
