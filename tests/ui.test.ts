@@ -104,6 +104,8 @@ test('Learning page edits, forgets and restores entries and saves independent se
     await page.setViewportSize({ width: 1440, height: 900 });
     const bootstrap = await fixture.owner.json('/api/bootstrap');
     await fixture.owner.action({ type: 'settings', settings: { ...bootstrap.settings, theme: 'light', fontSize: 24 } });
+    // The Shard detail is a modal popup; its scrim covers the navigation until it closes.
+    await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Learning', exact: true }).click();
     await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     for (const width of [1440, 390]) {
