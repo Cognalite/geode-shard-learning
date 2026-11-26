@@ -64,6 +64,25 @@ test('Learning page edits, forgets and restores entries and saves independent se
     expect(await detail.locator('.learning-kicker').getByText('Fact', { exact: true }).count()).toBe(1);
     await detail.getByRole('button', { name: 'Undo last change', exact: true }).click();
     await detail.getByRole('button', { name: 'Edit', exact: true }).waitFor();
+    // No route can age an entry, so the page is shown a cold copy of the real mistake; Reactivate is a real update.
+    const stateRoute = '**/api/modules/learning/route/state**';
+    await page.route(stateRoute, async (route: any) => {
+      const response = await route.fetch(), state = await response.json();
+      for (const entry of state.entries) if (entry.title === 'Verified repair') entry.state = 'faded';
+      await route.fulfill({ response, json: state });
+    });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    const cold = page.locator('.learning-node').filter({ hasText: 'Verified repair' });
+    await cold.getByText('Cold', { exact: true }).waitFor();
+    await cold.click();
+    await detail.getByText('Cold: kept and searchable, but no longer recalled automatically.', { exact: true }).waitFor();
+    expect(await detail.locator('.learning-kicker').getByText('Cold', { exact: true }).count()).toBe(1);
+    await page.screenshot({ path: join(output, 'learning-page-cold.png'), animations: 'disabled' });
+    await page.unroute(stateRoute);
+    await detail.getByRole('button', { name: 'Reactivate', exact: true }).click();
+    await detail.getByText('Reactivated. It will be recalled again.', { exact: true }).waitFor();
+    expect(await detail.getByRole('button', { name: 'Reactivate', exact: true }).count()).toBe(0);
+    expect((await (await fixture.route('learning', '/state')).json()).entries.find((entry: { title: string }) => entry.title === 'Verified repair')).toMatchObject({ state: 'active', revision: 2 });
     for (const width of [1440, 768, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       expect(await page.locator('.learning-page').evaluate((element: HTMLElement) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
