@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { ChatViewMessage, ShardContext, PermissionPolicyInput } from '@geode/shard-sdk/server';
 import { learning } from '../src/server';
 import { LearningStore } from '../src/storage';
+import { LearnedSkills } from '../src/skills';
 import { externalTool } from '../src/policy';
 
 const DAY = 24 * 60 * 60_000;
@@ -93,8 +94,11 @@ test('learning_search queries, browses and filters titles without use, and readi
     expect((await call('learning_search',{includeProfiles:true})).profiles).toHaveLength(1);
 
     seed.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global','procedure','chat-gone','{}');
+    new LearnedSkills(home).learn({name:'gone-procedure',description:'A chat procedure',instructions:'Run the check.',tier:'chat',scope:'global',chatId:'chat-gone',beforeCommit:()=>{}},'seed-gone');
+    expect(shard.skills!.list({} as never,signal,context)).toHaveLength(1);
     await shard.lifecycle!({type:'chat.deleted',chat:{id:'chat-gone'}} as never,signal,context);
     expect(seed.db.query('SELECT * FROM skill_candidates').all()).toEqual([]);
+    expect(shard.skills!.list({} as never,signal,context)).toEqual([]);
   } finally {seed.close();await close();}
 });
 

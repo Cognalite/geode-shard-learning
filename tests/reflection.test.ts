@@ -346,6 +346,12 @@ describe('personalization trust and skill moderation', () => {
     await chatTier.capture(); await chatTier.settled();
     expect(chatTier.reflection.jobs()[0]!.skipped).toEqual([]);
     expect(chatTier.skills.list().map(item => item.scope)).toEqual([{ kind: 'chat', chatId: 'chat-a' }]);
+
+    // One reference, or one that is not in this run's source, is not a repeated demonstration at any tier.
+    const thin = fixture([{ ...skill(), tier: 'chat', repeatedIn: ['message-2'] }, { ...skill(), tier: 'chat', repeatedIn: ['message-2', 'message-99'] }]);
+    await thin.capture(); await thin.settled();
+    expect(thin.reflection.jobs()[0]!.skipped).toEqual(Array(2).fill('A skill requires two retained repetition references'));
+    expect(thin.skills.list()).toEqual([]);
   });
 
   test('a scope at 8 self-written skills rejects new packages but still accepts edits', async () => {
