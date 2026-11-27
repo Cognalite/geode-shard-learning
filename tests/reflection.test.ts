@@ -333,6 +333,7 @@ describe('personalization trust and skill moderation', () => {
     };
     expect(await run('chat-a')).toEqual(['Skill candidate recorded (1 of 3 chats)']);
     expect(await run('chat-b')).toEqual(['Skill candidate recorded (2 of 3 chats)']);
+    expect(JSON.parse(f.requests.at(-1)!.prompt).pendingSkillNames).toEqual([{ name: 'reusable-procedure', chats: 1 }]);
     expect(await run('chat-b')).toEqual(['Skill candidate recorded (2 of 3 chats)']);
     expect(f.skills.list()).toEqual([]);
     expect(f.store.db.query('SELECT chat_id FROM learned_roots').all()).toEqual([]);

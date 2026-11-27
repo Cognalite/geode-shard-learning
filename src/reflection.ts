@@ -142,7 +142,9 @@ export class Reflection {
         }
       } catch { /* Reflection can still learn scoped facts when package inspection is unavailable. */ }
       const prompt=redact(JSON.stringify({feature:job.feature,outcome:job.outcome,source:job.source,
-        existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLearningTopics:this.store.pendingLearnings(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
+        existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLearningTopics:this.store.pendingLearnings(job.scope),
+        // Without the pending names a model cannot keep one skill name across the three chats the gate needs.
+        pendingSkillNames:this.store.db.query('SELECT topic AS name,COUNT(*) AS chats FROM skill_candidates WHERE scope=? GROUP BY topic').all(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
       const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},signal);
       if(reply.truncated) throw new Error('Reflection response was truncated');
       const text=reply.text.trim().replace(/^```(?:json)?\s*|\s*```$/g,'');
