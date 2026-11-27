@@ -2,7 +2,7 @@
 format: 3
 name: Learning Loop
 description: Learns from mistakes, keeps owner facts, personalizes to you and writes moderated skills.
-version: 3.0.0
+version: 3.0.1
 ---
 # Learning
 

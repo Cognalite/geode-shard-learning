@@ -4,7 +4,7 @@ import type { ChatViewMessage, LifecycleEvent, Selection, ShardContext } from '@
 import type { LearningStore } from './storage';
 import type { Source, MutationInput } from './types';
 import type { LearnedSkills } from './skills';
-import { excluded, externalTool, onlyPleasantries, redact, reflectionGuidance, scopeOf, sourceTarget } from './policy';
+import { excluded, externalMessage, onlyPleasantries, redact, reflectionGuidance, scopeOf, sourceTarget } from './policy';
 
 type Boundary = Extract<LifecycleEvent, {type:'run.outcome'|'compaction.committed'}>;
 type Feature = 'selfImprovement'|'personalization';
@@ -70,7 +70,7 @@ export class Reflection {
       try {const outcome=JSON.parse(result.text);return outcome.status==='exited'&&typeof outcome.exitCode==='number'&&outcome.exitCode!==0;}catch{return false;}
     }));
     const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)&&/(?:^|__)(?:shell|process|module_check|module_ui_check|browser_run)$/.test(calls.get(result.callId)?.name??'')));
-    const shardChat=!!(event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest), external=messages.some(message=>message.calls?.some(call=>externalTool(call.name)));
+    const shardChat=!!(event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest), external=messages.some(externalMessage);
     const source:Source={chatId:event.chat.id,sourceTarget:sourceTarget(event.chat),chatTitle:event.chat.title,runId:event.runId,messageIds:messages.map(message=>message.id),from:Math.min(...messages.map(message=>message.seq)),through,capturedAt:event.at,
       trust:shardChat || external?'untrusted':undefined,
       successfulTools:success.length>0,verifiedFix:failure&&fix?{failureMessageId:failure.id,fixMessageId:fix.id}:undefined,outcome:event.type==='run.outcome'?event.outcome:'checkpoint'};

@@ -2,7 +2,7 @@ import { routeJson, type ShardContext, type ShardDefinition, type ToolInput } fr
 import { LearningStore } from './storage';
 import { LearnedSkills } from './skills';
 import { Reflection, transcript } from './reflection';
-import { excluded, externalTool, redact, scopeOf, scopesOf, sourceTarget } from './policy';
+import { excluded, externalMessage, redact, scopeOf, scopesOf, sourceTarget } from './policy';
 import type { MutationInput, Source } from './types';
 
 const object=(value:unknown):Record<string,any>=>{if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Expected an object');return value as Record<string,any>;};
@@ -62,7 +62,7 @@ export function learning(context:ShardContext):LearningHandlers {
     const current=history.filter(message=>message.role==='user').at(-1);
     const through=history.at(-1)?.seq??0;store.observe(scope,input.chat.id,through);
     const source:Source={chatId:input.chat.id,sourceTarget:sourceTarget(page.chat),chatTitle:page.chat.title,messageIds:history.filter(message=>message.seq>=(current?.seq??through)).map(message=>message.id),from:current?.seq??through,through,capturedAt:Date.now(),
-      trust:page.chat.createdByModule||page.chat.shardRequest||history.some(message=>message.seq>=(current?.seq??through)&&message.calls?.some(call=>externalTool(call.name)))?'untrusted':undefined};
+      trust:page.chat.createdByModule||page.chat.shardRequest||history.some(message=>message.seq>=(current?.seq??through)&&externalMessage(message))?'untrusted':undefined};
     let value:unknown;
     if(input.name==='learning_manage') {
       if(Object.keys(args).some(key=>!['input','scope','intent','evidenceMessageIds'].includes(key)))throw new Error('Put operation, id, expectedRevision and changed fields inside input');
