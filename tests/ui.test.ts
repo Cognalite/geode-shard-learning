@@ -95,7 +95,7 @@ test('Learning page edits, forgets and restores entries and saves independent se
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.locator('[data-nav="shards"]').click();
     await page.getByRole('tab', { name: 'Installed', exact: true }).click();
-    await page.getByRole('list', { name: 'Installed Shards' }).getByRole('button', { name: 'Learning Loop', exact: true }).click();
+    await page.getByRole('region', { name: 'Installed Shards' }).getByRole('button', { name: 'Learning Loop', exact: true }).click();
     const panel = page.locator('[data-shard-detail="learning"]');
     await panel.getByRole('tab', { name: 'Settings', exact: true }).click();
     const settings = panel.locator('[data-shard-section="settings"]');
