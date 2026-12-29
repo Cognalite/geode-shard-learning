@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ChatViewMessage, LifecycleEvent, Selection, ShardContext } from '@geode/shard-sdk/server';
+import type { ChatViewMessage, LifecycleEvent, ModelReply, Selection, ShardContext } from '@geode/shard-sdk/server';
 import type { LearningStore } from './storage';
 import type { Source, MutationInput } from './types';
 import type { LearnedSkills } from './skills';
@@ -10,9 +10,105 @@ type Boundary = Extract<LifecycleEvent, {type:'run.outcome'|'compaction.committe
 type Feature = 'selfImprovement'|'personalization';
 interface Job {
   id:string; feature:Feature; scope:string; chatId:string; rootChatId:string; historyEpoch?:number;
-  selection:Selection; source:Source; outcome:string; status:'queued'|'running'|'completed'|'failed';
+  selection:Selection; fallbackSelection?:Selection; source:Source; outcome:string; status:'queued'|'running'|'completed'|'failed';
   messages?:ChatViewMessage[]; inspectedSkills?:{sourceId:string;skillMd:string;directory?:string;scope?:import('@geode/shard-sdk/server').ShardSkill['scope']}[];
   actions?:Record<string, any>[]; next:number; applied:number; skipped:string[]; error?:string;
+  createdAt?:number; updatedAt?:number;
+}
+const MAX_SETTLED_JOBS = 100;
+const exitToolPattern = /(?:^|__)(?:shell|process|process_wait)$/;
+const verifyToolPattern = /(?:^|__)(?:shell|process|process_wait|module_check|module_ui_check)$/;
+const unavailableSelectionPattern = /\b(?:unavailab\w*|unconfigur\w*|not configured|not found|unknown (?:provider|model)|no (?:api )?key|missing (?:api )?key|invalid model|model .* does not exist|provider .* (?:disabled|missing|unknown|unavailable|not configured))\b/i;
+
+function isUnavailableSelectionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return unavailableSelectionPattern.test(message);
+}
+
+function sameSelection(a: Selection, b: Selection): boolean {
+  return a.provider === b.provider && a.model === b.model && (a.effort ?? '') === (b.effort ?? '');
+}
+
+/** Extract and validate `{ actions: [...] }` even when a model wraps JSON in brief prose or a fenced block. */
+export function extractReflectionJson(raw: string): { actions: Record<string, any>[] } {
+  const trimmed = raw.trim();
+  if (!trimmed || /^No changes needed\.?$/i.test(trimmed)) return { actions: [] };
+
+  const validate = (parsed: unknown): { actions: Record<string, any>[] } | undefined => {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const obj = parsed as { actions?: unknown };
+    if (!Array.isArray(obj.actions)) return undefined;
+    if (obj.actions.length > 12) throw new Error('Reflection must return at most 12 actions');
+    return { actions: obj.actions as Record<string, any>[] };
+  };
+
+  const tryParse = (candidate: string): { actions: Record<string, any>[] } | undefined => {
+    try { return validate(JSON.parse(candidate)); }
+    catch (error) {
+      if (error instanceof Error && error.message === 'Reflection must return at most 12 actions') throw error;
+      return undefined;
+    }
+  };
+
+  const unfenced = trimmed.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+  const direct = tryParse(unfenced);
+  if (direct) return direct;
+
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inside = match[1]?.trim();
+    if (!inside) continue;
+    const found = tryParse(inside);
+    if (found) return found;
+  }
+
+  for (let start = trimmed.indexOf('{'); start !== -1; start = trimmed.indexOf('{', start + 1)) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < trimmed.length; i++) {
+      const ch = trimmed[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') { inString = true; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          const found = tryParse(trimmed.slice(start, i + 1));
+          if (found) return found;
+          break;
+        }
+      }
+    }
+  }
+
+  throw new Error('Reflection must return at most 12 actions');
+}
+
+function extractSkillDescription(input: Record<string, any> | undefined): string | undefined {
+  const skillMd = typeof input?.skillMd === 'string' ? input.skillMd : undefined;
+  if (skillMd) {
+    const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(skillMd);
+    if (match) {
+      try {
+        const parsed = Bun.YAML.parse(match[1]!) as Record<string, unknown> | null;
+        if (parsed && typeof parsed === 'object' && typeof parsed.description === 'string' && parsed.description.trim()) {
+          return redact(parsed.description.trim()).slice(0, 300);
+        }
+      } catch {
+        const line = /^description:[ \t]*["']?([^"'\r\n]+)/m.exec(match[1]!)?.[1]?.trim();
+        if (line) return redact(line).slice(0, 300);
+      }
+    }
+  }
+  if (typeof input?.description === 'string' && input.description.trim()) {
+    return redact(input.description.trim()).slice(0, 300);
+  }
+  return undefined;
 }
 export async function transcript(context:ShardContext, chatId:string, signal?:AbortSignal, from=0) {
   let page=await context.chats.get(chatId,{limit:200},signal);
@@ -26,7 +122,7 @@ function successfulCalls(messages:ChatViewMessage[]) {
   const calls=new Map(messages.flatMap(message=>(message.calls??[]).map(call=>[call.id,call] as const)));
   return messages.flatMap(message=>(message.results??[]).filter(result=>{
     const call=calls.get(result.callId); if(!call || result.error || result.status==='pending' || result.status==='progress') return false;
-    if(/(?:^|__)(?:shell|process)$/.test(call.name)) {
+    if(exitToolPattern.test(call.name)) {
       try { const outcome=JSON.parse(result.text); return outcome.status==='exited'&&outcome.exitCode===0; } catch { return false; }
     }
     return true;
@@ -42,7 +138,14 @@ export class Reflection {
     store.db.exec('CREATE TABLE IF NOT EXISTS reflection_jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS learned_roots (chat_id TEXT PRIMARY KEY, action_id TEXT NOT NULL)');
   }
   jobs() { return (this.store.db.query('SELECT value FROM reflection_jobs ORDER BY rowid').all() as {value:string}[]).map(row=>JSON.parse(row.value) as Job); }
-  private save(job:Job) { this.store.db.query('INSERT INTO reflection_jobs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(job.id,JSON.stringify(job,(_key,value)=>typeof value==='string'?redact(value):value)); }
+  private save(job:Job) {
+    const now=Date.now();
+    const record:Job={...job,createdAt:job.createdAt??now,updatedAt:now};
+    this.store.db.query('INSERT INTO reflection_jobs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(record.id,JSON.stringify(record,(_key,value)=>typeof value==='string'?redact(value):value));
+    if(record.status==='completed'||record.status==='failed') {
+      this.store.db.query(`DELETE FROM reflection_jobs WHERE json_extract(value,'$.status') IN ('completed','failed') AND rowid NOT IN (SELECT rowid FROM reflection_jobs WHERE json_extract(value,'$.status') IN ('completed','failed') ORDER BY COALESCE(json_extract(value,'$.updatedAt'),rowid) DESC, rowid DESC LIMIT ?)`).run(MAX_SETTLED_JOBS);
+    }
+  }
   start() { this.kick(); }
   cancel(chatId:string) {
     this.controllers.get(chatId)?.abort(new Error('Learning stopped'));
@@ -66,10 +169,10 @@ export class Reflection {
     const calls=new Map(messages.flatMap(message=>(message.calls??[]).map(call=>[call.id,call] as const)));
     const failure=messages.find(message=>message.results?.some(result=>{
       if(result.error)return true;
-      if(!/(?:^|__)(?:shell|process)$/.test(calls.get(result.callId)?.name??''))return false;
+      if(!exitToolPattern.test(calls.get(result.callId)?.name??''))return false;
       try {const outcome=JSON.parse(result.text);return outcome.status==='exited'&&typeof outcome.exitCode==='number'&&outcome.exitCode!==0;}catch{return false;}
     }));
-    const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)&&/(?:^|__)(?:shell|process|module_check|module_ui_check|browser_run)$/.test(calls.get(result.callId)?.name??'')));
+    const fix=failure&&messages.find(message=>message.seq>failure.seq&&message.results?.some(result=>success.includes(result)&&verifyToolPattern.test(calls.get(result.callId)?.name??'')));
     const shardChat=!!(event.chat.createdByModule || event.chat.shardRequest || page.chat.shardRequest), external=messages.some(externalMessage);
     const source:Source={chatId:event.chat.id,sourceTarget:sourceTarget(event.chat),chatTitle:event.chat.title,runId:event.runId,messageIds:messages.map(message=>message.id),from:Math.min(...messages.map(message=>message.seq)),through,capturedAt:event.at,
       trust:shardChat || external?'untrusted':undefined,
@@ -93,9 +196,10 @@ export class Reflection {
       const boundary=event.type==='compaction.committed'?`checkpoint:${event.through}`:`${event.outcome}:${through}:${event.run.modelTurns??0}`;
       const id=`${event.runId}:${boundary}:${feature}`;
       if(this.store.db.query('SELECT 1 FROM reflection_jobs WHERE id=?').get(id)) continue;
+      const override=settings.selection;
       const job:Job={id,feature,scope,chatId:event.chat.id,rootChatId:event.chat.worker?.rootChatId??event.chat.id,historyEpoch:page.chat.historyEpoch,
-        selection:(settings.selection??selection) as Selection,source:feature==='personalization'?personal:source,outcome:source.outcome!,status:'queued',
-        messages:feature==='personalization'?bound(external?users:messages,false):bound(messages,true),next:0,applied:0,skipped:[]};
+        selection:(override??selection) as Selection,...(override?{fallbackSelection:selection as Selection}:{}),source:feature==='personalization'?personal:source,outcome:source.outcome!,status:'queued',
+        messages:feature==='personalization'?bound(external?users:messages,false):bound(messages,true),next:0,applied:0,skipped:[],createdAt:Date.now(),updatedAt:Date.now()};
       this.save(job);
     }
     this.kick();
@@ -116,7 +220,7 @@ export class Reflection {
       catch(error) {
         if(this.lifetime.signal.aborted) break;
         job.status='failed'; job.error=redact(error instanceof Error?error.message:String(error)).slice(0,500);
-        delete job.messages; delete job.inspectedSkills; this.save(job);
+        delete job.messages; delete job.inspectedSkills; delete job.fallbackSelection; this.save(job);
         await this.context.activity.log('warn','Learning reflection failed',{jobId:job.id,error:job.error}).catch(()=>{});
       }
       this.controllers.delete(job.chatId);
@@ -145,11 +249,19 @@ export class Reflection {
         existingKnowledge:this.store.list(job.scope).slice(0,80),pendingLearningTopics:this.store.pendingLearnings(job.scope),
         // Without the pending names a model cannot keep one skill name across the three chats the gate needs.
         pendingSkillNames:this.store.db.query('SELECT topic AS name,COUNT(*) AS chats FROM skill_candidates WHERE scope=? GROUP BY topic').all(job.scope),inspectedSkills:job.inspectedSkills,messages:job.messages}));
-      const reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},signal);
+      let reply:ModelReply;
+      try {
+        reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:job.selection},signal);
+      } catch(error) {
+        if(signal.aborted||!isUnavailableSelectionError(error))throw error;
+        const fallback=job.fallbackSelection??(this.store.settings()[job.feature].selection?await this.selection(job.chatId).catch(()=>undefined):undefined);
+        if(!fallback||sameSelection(fallback,job.selection))throw error;
+        await this.context.activity.log('warn','Learning reflection model override unavailable; retrying with task model',{jobId:job.id,failedSelection:{provider:job.selection.provider,model:job.selection.model},fallbackSelection:{provider:fallback.provider,model:fallback.model},error:redact(error instanceof Error?error.message:String(error)).slice(0,300)}).catch(()=>{});
+        job.selection=fallback; delete job.fallbackSelection; this.save(job);
+        reply=await this.context.model.generate({system:reflectionGuidance,prompt:prompt.slice(0,180_000),selection:fallback},signal);
+      }
       if(reply.truncated) throw new Error('Reflection response was truncated');
-      const text=reply.text.trim().replace(/^```(?:json)?\s*|\s*```$/g,'');
-      const value=!text || /^No changes needed\.?$/i.test(text)?{actions:[]}:JSON.parse(text);
-      if(!value || !Array.isArray(value.actions) || value.actions.length>12) throw new Error('Reflection must return at most 12 actions');
+      const value=extractReflectionJson(reply.text);
       job.actions=value.actions; this.save(job);
     }
     this.guard(job);
@@ -197,7 +309,8 @@ export class Reflection {
             if(this.skills.list().filter(skill=>JSON.stringify(skill.scope)===JSON.stringify(scope)).length>=8) throw new Error('This scope already has 8 self-written skills; only edits are allowed');
             if(action.input?.operation!=='edit') {
               if(!topic) throw new Error('A new skill needs a name');
-              this.store.db.query('INSERT OR IGNORE INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run(job.scope,topic,job.rootChatId,JSON.stringify({actionId}));
+              const description=extractSkillDescription(action.input);
+              this.store.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?) ON CONFLICT(scope,topic,chat_id) DO UPDATE SET data=excluded.data').run(job.scope,topic,job.rootChatId,JSON.stringify({actionId,...(description?{description}:{}),capturedAt:Date.now()}));
               const chats=(this.store.db.query('SELECT COUNT(*) AS count FROM skill_candidates WHERE scope=? AND topic=?').get(job.scope,topic) as {count:number}).count;
               if(chats<3) throw new Error(`Skill candidate recorded (${chats} of 3 chats)`);
             }
@@ -211,7 +324,7 @@ export class Reflection {
       } catch(error) { job.skipped.push(redact(error instanceof Error?error.message:String(error)).slice(0,300)); }
       this.save({...job,next:job.next+1});
     }
-    job.status='completed'; delete job.messages; delete job.inspectedSkills; delete job.actions; this.save(job);
+    job.status='completed'; delete job.messages; delete job.inspectedSkills; delete job.actions; delete job.fallbackSelection; this.save(job);
   }
   async close() { this.disposed=true; this.lifetime.abort(); await this.work; }
 }

@@ -106,3 +106,46 @@ export interface LearningSettings {
 export type SettingsPatch = { [K in keyof LearningSettings]?: boolean | { enabled?: boolean; selection?: Selection | null } };
 /** What recall and title search return for a learning; the body is read by ID. */
 export type LearningTitle = Pick<Entry, 'id' | 'scope' | 'title' | 'trust' | 'revision' | 'state'> & { learningKind: LearningKind };
+
+export interface PendingLearningCandidate {
+  topic: string;
+  title: string;
+  content: string;
+  confidence: 'verified' | 'tentative';
+  tags?: string[];
+  chatCount: number;
+  updatedAt: number;
+}
+
+export interface PendingSkillCandidate {
+  topic: string;
+  description?: string;
+  chatCount: number;
+  updatedAt: number;
+}
+
+export interface ScopeInfo {
+  scope: string;
+  name: string;
+  folder?: string;
+  available?: boolean;
+}
+
+export interface ReflectionJobSummary {
+  id: string;
+  feature: 'selfImprovement' | 'personalization';
+  scope: string;
+  chatId: string;
+  rootChatId: string;
+  historyEpoch?: number;
+  selection: Selection;
+  source: Source;
+  outcome: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  next: number;
+  applied: number;
+  skipped: string[];
+  error?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}

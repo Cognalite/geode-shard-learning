@@ -107,8 +107,8 @@ test('the tool surface is learning_search and learning_manage; external tools ar
   for(const name of ['recall_history','memory_search','memory_manage','personal-detail','lessonId'])expect(declarations).not.toContain(name);
   expect(declarations).toContain('learning_search: {');
   expect(declarations).toContain('learning_manage: {');
-  for(const name of ['discover_tools','call_tool','shell','process_read','read','edit','find_files','search_text','script','module_check','present_html','update_plan','wait','subagent_start','shard_learning__learning_search','shard_code__run'])expect(externalTool(name)).toBe(false);
-  for(const name of ['shard_web__fetch','shard_browser__run','mcp_docs__search_1a2b','GoogleGmailRead','custom_weather_lookup','web_fetch','unknown_tool'])expect(externalTool(name)).toBe(true);
+  for(const name of ['discover_tools','call_tool','shell','process_read','process_wait','read','write','edit','apply_patch','find_files','search_text','script','module_check','present_html','open_workspace','update_plan','ask_user','wait','image_edit','image_generate','shard_search','shard_install','shard_settings','logins_list','login_request','login_save','login_delete','servers_list','server_request','server_save','server_delete','subagent_start','shard_learning__learning_search','shard_code__run'])expect(externalTool(name)).toBe(false);
+  for(const name of ['mcp_search','shard_web__fetch','shard_browser__run','mcp_docs__search_1a2b','GoogleGmailRead','custom_weather_lookup','web_fetch','unknown_tool'])expect(externalTool(name)).toBe(true);
 });
 
 test('state snapshots entries and reflection progress together before source metadata awaits', async () => {
@@ -141,4 +141,150 @@ test('state snapshots entries and reflection progress together before source met
     expect(after.events).toHaveLength(2);
     expect(after.revisions.map((revision:{revision:number})=>revision.revision)).toEqual([2,1]);
   } finally {await shard.shutdown!(context);store.close();rmSync(home,{recursive:true,force:true});}
+});
+
+test('SDK 3.7 gateway tool calls resolve folder-matched project scopes, support search/manage and refuse automatic learn', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'learning-gateway-'));
+  const rootProj = join(home, 'workspace', 'app');
+  const nestedProj = join(home, 'workspace', 'app', 'packages', 'web');
+  const otherProj = join(home, 'workspace', 'other');
+  const chats = [
+    { id: 'chat-root', folder: rootProj, projectId: 'proj-root', projectFolder: rootProj, title: 'Root', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+    { id: 'chat-nested', folder: nestedProj, projectId: 'proj-web', projectFolder: nestedProj, title: 'Web', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+    { id: 'chat-other', folder: otherProj, projectId: 'proj-other', projectFolder: otherProj, title: 'Other', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+  ];
+  const context = {
+    check: true,
+    storage: { path: home },
+    settings: {},
+    chats: {
+      get: async (id: string) => {
+        const found = chats.find(c => c.id === id);
+        if (!found) throw new Error('Chat not found');
+        return { chat: found, messages: [] };
+      },
+      list: async () => chats,
+    },
+    ui: { emit: async () => {} },
+  } as unknown as ShardContext;
+  const shard = learning(context), signal = new AbortController().signal;
+  const callGateway = async (name: string, args: Record<string, unknown>, folder: string, chatId = 'shard:code') =>
+    JSON.parse((await shard.tool({ name, callId: crypto.randomUUID(), chat: { id: chatId, folder }, args }, signal)).text);
+  try {
+    // Automatic intent 'learn' or omitted intent is refused on gateway calls.
+    await expect(callGateway('learning_manage', { input: { operation: 'create', kind: 'learning', learningKind: 'mistake', title: 'Auto', content: 'Should fail.' } }, rootProj)).rejects.toThrow('intent "manage"');
+    await expect(callGateway('learning_manage', { intent: 'learn', input: { operation: 'create', kind: 'learning', learningKind: 'mistake', title: 'Auto', content: 'Should fail.' } }, rootProj)).rejects.toThrow('intent "manage"');
+
+    // Explicit manage in global, root project, and nested project (longest prefix wins).
+    const globalFact = (await callGateway('learning_manage', { intent: 'manage', scope: 'global', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Global convention', content: 'Use Bun everywhere.', confidence: 'verified' } }, join(home, 'unmatched'))).entry;
+    expect(globalFact).toMatchObject({ scope: 'global', sources: [] });
+
+    const rootFact = (await callGateway('learning_manage', { intent: 'manage', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Root build command', content: 'Run bun run build.', confidence: 'verified' } }, join(rootProj, 'src'))).entry;
+    expect(rootFact).toMatchObject({ scope: 'project:proj-root', sources: [] });
+
+    const nestedFact = (await callGateway('learning_manage', { intent: 'manage', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Web bundle note', content: 'CSS modules enabled.', confidence: 'verified' } }, join(nestedProj, 'components'))).entry;
+    expect(nestedFact).toMatchObject({ scope: 'project:proj-web', sources: [] });
+
+    // Unmatched folder with explicit scope: 'project' fails cleanly.
+    await expect(callGateway('learning_manage', { intent: 'manage', scope: 'project', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'No project', content: 'No match.' } }, join(home, 'unmatched'))).rejects.toThrow('No matching Geode project');
+
+    // Search from nested project sees global + nested project (not root or other), and full read works.
+    const nestedSearch = await callGateway('learning_search', {}, join(nestedProj, 'components'));
+    expect(nestedSearch.learnings.map((l: { id: string }) => l.id).sort()).toEqual([globalFact.id, nestedFact.id].sort());
+    expect((await callGateway('learning_search', { id: nestedFact.id }, join(nestedProj, 'components'))).content).toBe('CSS modules enabled.');
+
+    // Non-shard unknown chatId also falls back cleanly to gateway folder resolution.
+    const fallbackSearch = await callGateway('learning_search', { query: 'build' }, join(rootProj, 'src'), 'synthetic-id');
+    expect(fallbackSearch.learnings.map((l: { id: string }) => l.id)).toEqual([rootFact.id]);
+  } finally {
+    await shard.shutdown!(context);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('context() uses lightweight limit 20 text-only fetch with fallback, and routes expose candidates, basename scopes and settings alias', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'learning-routes-'));
+  const getCalls: { limit?: number; text?: boolean }[] = [];
+  const chats = [
+    { id: 'c1', folder: join(home, 'alpha', 'web'), projectId: 'p1', projectFolder: join(home, 'alpha', 'web'), title: 'Alpha Web', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+    { id: 'c2', folder: join(home, 'beta', 'web'), projectId: 'p2', projectFolder: join(home, 'beta', 'web'), title: 'Beta Web', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+    { id: 'c3', folder: join(home, 'gamma', 'api'), projectId: 'p3', projectFolder: join(home, 'gamma', 'api'), title: 'Gamma API', revision: 1, createdAt: 1, updatedAt: 2, selection: { provider: 'test', model: 'test', hasOptions: false } },
+  ];
+  let messages: ChatViewMessage[] = Array.from({ length: 20 }, (_, i) => ({ id: `t-${i}`, seq: i + 10, role: 'tool' as const, text: 'ok', createdAt: 10 + i, status: 'complete' as const, attachments: [] }));
+  let emitted = 0;
+  const context = {
+    check: true,
+    storage: { path: home },
+    settings: {},
+    chats: {
+      get: async (id: string, opts?: { limit?: number; text?: boolean }) => {
+        getCalls.push({ limit: opts?.limit, text: opts?.text });
+        const chat = chats.find(c => c.id === id) ?? chats[0]!;
+        if ((opts?.limit ?? 200) >= 200) {
+          return { chat, messages: [{ id: 'u-1', seq: 1, role: 'user' as const, text: 'database migration', createdAt: 1, status: 'complete' as const, attachments: [] }, ...messages] };
+        }
+        return { chat, messages, nextBefore: 9 };
+      },
+      list: async () => chats,
+    },
+    ui: { emit: async () => { emitted++; } },
+  } as unknown as ShardContext;
+  const shard = learning(context), signal = new AbortController().signal;
+  const route = async (path: string, method: 'GET' | 'POST' | 'PUT' = 'GET', body?: unknown) =>
+    shard.routes!({ path, method, headers: [], ...(body !== undefined ? { body: Buffer.from(JSON.stringify(body)).toString('base64') } : {}) }, signal, context);
+
+  try {
+    // Fallback triggers when trailing 20 messages have no user message.
+    await shard.context!({ chat: { id: 'c1' }, run: { consumedSeq: 50 } } as never, signal, context);
+    expect(getCalls).toEqual([{ limit: 20, text: true }, { limit: 200, text: true }]);
+
+    // Single lightweight fetch when a user message is present in the trailing 20.
+    getCalls.length = 0;
+    messages = [{ id: 'u-recent', seq: 30, role: 'user', text: 'quick check', createdAt: 30, status: 'complete', attachments: [] }];
+    await shard.context!({ chat: { id: 'c1' }, run: { consumedSeq: 50 } } as never, signal, context);
+    expect(getCalls).toEqual([{ limit: 20, text: true }]);
+
+    // Scopes use clean basenames and disambiguate duplicate basenames with parent folder.
+    const state = await (await route('/state')).json();
+    expect(state.scopes).toEqual([
+      { scope: 'global', name: 'Global' },
+      { scope: 'project:p1', name: 'alpha/web', folder: join(home, 'alpha', 'web') },
+      { scope: 'project:p2', name: 'beta/web', folder: join(home, 'beta', 'web') },
+      { scope: 'project:p3', name: 'api', folder: join(home, 'gamma', 'api') },
+    ]);
+
+    // Settings alias /settings/settings works alongside /settings and /settings/learning.
+    expect((await (await route('/settings/settings', 'PUT', { selfImprovement: false })).json()).selfImprovement.enabled).toBe(false);
+    expect((await (await route('/settings/settings', 'GET')).json()).selfImprovement.enabled).toBe(false);
+    expect((await (await route('/settings/settings', 'PUT', { selfImprovement: true })).json()).selfImprovement.enabled).toBe(true);
+
+    // Seed pending learning & skill candidates and exercise approve/dismiss routes.
+    const seed = new LearningStore(home);
+    try {
+      seed.mutate('global', { operation: 'create', kind: 'learning', learningKind: 'mistake', title: 'Cache invalidation', content: 'Flush edge cache after deploy.', confidence: 'verified' }, { chatId: 'c1', through: 1, capturedAt: 100 }, { automatic: true });
+      seed.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global', 'release-check', 'c1', JSON.stringify({ actionId: 'a1', description: 'Verify build artifacts', capturedAt: 200 }));
+    } finally { seed.close(); }
+
+    const withPending = await (await route('/state')).json();
+    expect(withPending.pendingLearnings).toHaveLength(1);
+    expect(withPending.pendingSkills).toEqual([{ topic: 'release-check', description: 'Verify build artifacts', chatCount: 1, updatedAt: 200 }]);
+
+    emitted = 0;
+    const approveRes = await route('/candidates/approve', 'POST', { scope: 'global', topic: 'cache invalidation' });
+    expect(approveRes.ok).toBe(true);
+    expect((await approveRes.json()).entry).toMatchObject({ title: 'Cache invalidation', learningKind: 'mistake', state: 'active' });
+    expect(emitted).toBe(1);
+
+    const dismissRes = await route('/candidates/dismiss', 'POST', { scope: 'global', kind: 'skill', topic: 'release-check' });
+    expect(dismissRes.ok).toBe(true);
+    expect(await dismissRes.json()).toEqual({ dismissed: true });
+    expect(emitted).toBe(2);
+
+    const afterCandidates = await (await route('/state')).json();
+    expect(afterCandidates.pendingLearnings).toEqual([]);
+    expect(afterCandidates.pendingSkills).toEqual([]);
+  } finally {
+    await shard.shutdown!(context);
+    rmSync(home, { recursive: true, force: true });
+  }
 });

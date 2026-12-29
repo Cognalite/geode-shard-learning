@@ -4,7 +4,7 @@ import { guidance } from '../src/policy';
 
 let handlers: ReturnType<typeof learning>;
 
-defineShard({
+export default defineShard({
   start(context) { handlers = learning(context); },
   tools: {
     learning_search: {

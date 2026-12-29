@@ -1,22 +1,51 @@
-import { defineModule, Entry, NavRow, SettingsIcon, useModulePage } from '@geode/ui';
-import LearningPage from './LearningPage';
+import { defineModule } from '@geode/ui';
+import ActivityPane from './ActivityPane';
+import KnowledgePane from './KnowledgePane';
 import LearningSettings from './LearningSettings';
 
-function LearningPageEntry() { return <Entry name="learning.page" />; }
-
-function LearningNav() {
-  const page = useModulePage('page');
-  return <NavRow label="Learning" icon={<SettingsIcon name="spark" />} active={page.active} aria-current={page.active ? 'page' : undefined} onClick={page.open} />;
-}
-
 export default defineModule({
-  settings: [{ id: 'learning', title: 'Learning', description: 'Automatic learning and personalization.', entry: 'learning.settings' }],
-  entries: {
-    'learning.page': { component: LearningPage, source: ['ui/LearningPage.tsx', 'ui/state.ts', 'ui/learning.css'], description: 'Learnings, profiles and self-written skills over time.' },
-    'learning.settings': { component: LearningSettings, source: ['ui/LearningSettings.tsx', 'ui/state.ts'], description: 'Self-improvement and Personalization with task model overrides.' },
-  },
-  add: [
-    { to: 'shell.nav-extras', id: 'navigation', component: LearningNav, order: 20 },
-    { to: 'shell.pages', id: 'page', component: LearningPageEntry, order: 20 },
+  settings: [
+    {
+      id: 'knowledge',
+      title: 'Knowledge',
+      description: 'Saved learnings, profile, and self-written skills.',
+      icon: 'spark',
+      chrome: 'bare',
+      entry: 'learning.knowledge',
+    },
+    {
+      id: 'activity',
+      title: 'Activity',
+      description: 'Recent changes and background reflection runs.',
+      icon: 'clock',
+      chrome: 'bare',
+      entry: 'learning.activity',
+    },
+    {
+      id: 'settings',
+      title: 'Settings',
+      description: 'Self-improvement and Personalization with task model overrides.',
+      icon: 'sliders',
+      chrome: 'section',
+      entry: 'learning.settings',
+    },
   ],
+  entries: {
+    'learning.knowledge': {
+      component: KnowledgePane,
+      source: ['ui/KnowledgePane.tsx', 'ui/EntryDetail.tsx', 'ui/EntryDialog.tsx', 'ui/SkillDetail.tsx', 'ui/store.ts', 'ui/state.ts', 'ui/learning.css'],
+      description: 'Searchable learnings, profile entries, pending candidates and self-written skills.',
+    },
+    'learning.activity': {
+      component: ActivityPane,
+      source: ['ui/ActivityPane.tsx', 'ui/EntryDetail.tsx', 'ui/store.ts', 'ui/state.ts', 'ui/learning.css'],
+      description: 'Chronological learning changes and recent reflection runs.',
+    },
+    'learning.settings': {
+      component: LearningSettings,
+      source: ['ui/LearningSettings.tsx', 'ui/store.ts', 'ui/state.ts', 'ui/learning.css'],
+      description: 'Self-improvement and Personalization controls with model overrides.',
+    },
+  },
+  styles: ['ui/learning.css'],
 });

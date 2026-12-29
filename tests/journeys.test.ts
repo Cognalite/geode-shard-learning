@@ -9,7 +9,15 @@ import { excluded, guidance, onlyPleasantries } from '../src/policy';
 const { startGeode } = await import(pathToFileURL(join(process.env.GEODE_CHECKOUT!, 'dist/sdk/testing.js')).href);
 const repo = resolve(import.meta.dir, '..');
 interface Job { chatId: string; feature: string; status: string; applied: number; skipped: string[]; error?: string; source: { runId: string; messageIds: string[]; from: number; through: number; successfulTools?: boolean } }
-interface State { entries: Entry[]; jobs: Job[]; settings: LearningSettings; skills: { sourceId: string; backupId?: string }[] }
+interface State {
+  entries: Entry[];
+  jobs: Job[];
+  settings: LearningSettings;
+  skills: { sourceId: string; backupId?: string }[];
+  scopes: { scope: string; name: string; folder?: string; available?: boolean }[];
+  pendingLearnings: { topic: string; title: string; content: string; chatCount: number }[];
+  pendingSkills: { topic: string; description?: string; chatCount: number }[];
+}
 interface View { chat: { run?: { id: string; status: string } }; messages: { id: string; seq: number; text: string; role: string; status: string; calls?: { id: string }[]; results?: { callId: string; text: string; error?: boolean }[] }[] }
 
 async function route<T>(geode: GeodeFixture, path: string, body?: unknown): Promise<T> {
@@ -144,6 +152,8 @@ test('real reflection, title recall, Forget/Undo, fresh evidence and moderated o
     const { chat: { projectId } } = await geode.owner.json<{ chat: { projectId: string } }>(`/api/chats/${projectChat}`);
     const projectFact = (await route<MutationResult>(geode, '/mutate', { scope: `project:${projectId}`, operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Workshop bicycle keys', content: 'Workshop bicycle keys are stored in the copper cabinet.', confidence: 'verified' })).entry!;
     expect(projectFact).toMatchObject({ scope: `project:${projectId}`, state: 'active' });
+    const projectState = await route<State>(geode, `/state?scope=${encodeURIComponent(`project:${projectId}`)}`);
+    expect(projectState.scopes).toContainEqual({ scope: `project:${projectId}`, name: 'bicycle-project', folder: projectFolder });
     const scoped = (await toolIn<{ learnings: { id: string }[] }>(geode, projectChat, 'learning_search', { query: 'bicycle winter workshop keys' })).learnings;
     expect(scoped.map(item => item.id)).toEqual(expect.arrayContaining([fact.id, projectFact.id]));
     expect(await titles('workshop bicycle keys')).not.toContain(projectFact.id);
@@ -199,6 +209,11 @@ test('real reflection, title recall, Forget/Undo, fresh evidence and moderated o
       expect(skillJob.source.messageIds).toEqual(expect.arrayContaining(references));
       expect(skillJob.skipped).toEqual(attempt < 3 ? [`Skill candidate recorded (${attempt} of 3 chats)`] : []);
       expect(state.skills).toHaveLength(attempt < 3 ? 0 : 1);
+      if (attempt < 3) {
+        expect(state.pendingSkills).toEqual([expect.objectContaining({ topic: 'verify-procedure', description: 'Verify a repeated procedure before relying on it.', chatCount: attempt })]);
+      } else {
+        expect(state.pendingSkills).toEqual([]);
+      }
     }
     const catalog = await geode.owner.json<{ sourceId: string; name: string; localName?: string; selfWritten?: boolean; backupId?: string }[]>('/api/skills?mode=all');
     const skill = catalog.find(skill => skill.localName === 'verify-procedure')!;

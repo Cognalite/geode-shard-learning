@@ -3,7 +3,7 @@ import { monotonicNow } from '@geode/shard-sdk/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Draft, Entry, EntryKind, EventStatus, LearningEvent, LearningKind, LearningSettings, LearningTitle, MutationInput, MutationResult, Revision, SettingsPatch, Source } from './types';
+import type { Draft, Entry, EntryKind, EventStatus, LearningEvent, LearningKind, LearningSettings, LearningTitle, MutationInput, MutationResult, PendingLearningCandidate, PendingSkillCandidate, Revision, SettingsPatch, Source } from './types';
 
 export * from './types';
 
@@ -20,6 +20,35 @@ const topic = (value: string) => value.toLocaleLowerCase().replace(/[^\p{L}\p{N}
 const words = (value: string) => [...new Set(value.toLocaleLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? [])];
 const stopWords = new Set('the and for with that this from what when how you your can please help have has are was will would could should not into use using need want work task about all now get make our but its they them then than just also some any yes hello hi is to of in on it as be by do an at my me we or'.split(' '));
 const terms = (value: string) => words(value).filter(word => !stopWords.has(word)).slice(0, 32);
+
+function stem(word: string): string {
+  if (word.length < 5) return word;
+  if (word.endsWith('ies') && word.length >= 6) return `${word.slice(0, -3)}y`;
+  if (word.endsWith('ied') && word.length >= 6) return `${word.slice(0, -3)}y`;
+  let base = word;
+  if (word.endsWith('ing') && word.length >= 7) base = word.slice(0, -3);
+  else if (word.endsWith('ed') && word.length >= 6) base = word.slice(0, -2);
+  else if (word.endsWith('es') && word.length >= 6) base = word.slice(0, -2);
+  else if (word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us') && !word.endsWith('is')) base = word.slice(0, -1);
+  if (base !== word && base.length >= 5 && base.at(-1) === base.at(-2) && /[bcdfghjklmnpqrstvwxyz]/.test(base.at(-1)!)) {
+    base = base.slice(0, -1);
+  }
+  return base.length >= 4 ? base : word;
+}
+
+function matchWord(term: string, termStem: string, tokenSet: Set<string>, tokens: string[], stems: string[]): 'exact' | 'fuzzy' | 'none' {
+  if (tokenSet.has(term)) return 'exact';
+  if (term.length < 4) return 'none';
+  for (let i = 0; i < tokens.length; i++) {
+    const candidate = tokens[i]!;
+    if (candidate.length < 4) continue;
+    const candidateStem = stems[i]!;
+    if (termStem === candidateStem) return 'fuzzy';
+    if (candidate.startsWith(term) || term.startsWith(candidate)) return 'fuzzy';
+    if (termStem.length >= 4 && candidateStem.length >= 4 && (candidateStem.startsWith(termStem) || termStem.startsWith(candidateStem))) return 'fuzzy';
+  }
+  return 'none';
+}
 
 export class LearningError extends Error {
   constructor(message: string, public status = 400, public code = 'invalid_knowledge_input') { super(message); }
@@ -212,6 +241,140 @@ export class LearningStore {
     return [...grouped.values()].slice(-40);
   }
 
+  pendingLearningCandidates(scope: string): PendingLearningCandidate[] {
+    scopeId(scope);
+    const rows = this.db.query('SELECT topic, chat_id, data FROM learning_candidates WHERE scope=?').all(scope) as { topic: string; chat_id: string; data: string }[];
+    const grouped = new Map<string, { candidate: Candidate; chatIds: Set<string>; updatedAt: number }>();
+    for (const row of rows) {
+      const parsed = JSON.parse(row.data) as Candidate;
+      if (this.#suppressed(scope, parsed.source)) continue;
+      const at = parsed.source.capturedAt ?? 0;
+      const existing = grouped.get(row.topic);
+      if (!existing) {
+        grouped.set(row.topic, { candidate: parsed, chatIds: new Set([row.chat_id]), updatedAt: at });
+      } else {
+        existing.chatIds.add(row.chat_id);
+        if (at >= existing.updatedAt) {
+          existing.candidate = parsed;
+          existing.updatedAt = at;
+        }
+      }
+    }
+    return [...grouped.entries()]
+      .map(([candidateTopic, group]): PendingLearningCandidate => ({
+        topic: candidateTopic,
+        title: group.candidate.draft.title,
+        content: group.candidate.draft.content,
+        confidence: group.candidate.draft.confidence,
+        ...(group.candidate.draft.tags?.length ? { tags: group.candidate.draft.tags } : {}),
+        chatCount: group.chatIds.size,
+        updatedAt: group.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title));
+  }
+
+  approvePendingLearning(scope: string, candidateTopic: string): MutationResult {
+    scopeId(scope);
+    const rawKey = text(candidateTopic, 'Pending learning topic', 200);
+    this.#fade();
+    return this.db.transaction((): MutationResult => {
+      let matchedTopic = rawKey;
+      let rows = this.db.query('SELECT data FROM learning_candidates WHERE scope=? AND topic=?').all(scope, matchedTopic) as DataRow[];
+      if (!rows.length) {
+        const normalized = topic(rawKey);
+        if (normalized && normalized !== matchedTopic) {
+          matchedTopic = normalized;
+          rows = this.db.query('SELECT data FROM learning_candidates WHERE scope=? AND topic=?').all(scope, matchedTopic) as DataRow[];
+        }
+      }
+      const candidates = rows.map(row => JSON.parse(row.data) as Candidate).filter(item => !this.#suppressed(scope, item.source));
+      if (!candidates.length) throw new LearningError('Pending learning candidate not found', 404, 'knowledge_not_found');
+      candidates.sort((a, b) => (b.source.capturedAt ?? 0) - (a.source.capturedAt ?? 0));
+      const latest = candidates[0]!;
+      const draft: Draft = {
+        kind: 'learning',
+        learningKind: 'mistake',
+        title: redactText(latest.draft.title),
+        content: redactText(latest.draft.content),
+        confidence: latest.draft.confidence === 'verified' ? 'verified' : 'tentative',
+        ...(latest.draft.tags?.length ? { tags: latest.draft.tags.map(redactText) } : {}),
+      };
+      const sources: Source[] = [];
+      for (const item of candidates) {
+        if (!sources.some(existing => JSON.stringify(existing) === JSON.stringify(item.source))) sources.push(structuredClone(item.source));
+      }
+      const now = this.#now();
+      const existing = this.list(scope, true).find(entry => entry.kind === 'learning' && entry.learningKind === 'mistake' && ['active', 'faded'].includes(entry.state) && topic(entry.title) === topic(draft.title));
+      let next: Entry;
+      let status: EventStatus;
+      if (existing) {
+        const mergedSources = [...existing.sources];
+        for (const src of sources) {
+          if (!mergedSources.some(item => JSON.stringify(item) === JSON.stringify(src))) mergedSources.push(src);
+        }
+        next = { ...existing, ...draft, sources: mergedSources, state: 'active', revision: existing.revision + 1, updatedAt: now, lastUsedAt: now };
+        delete next.profileKind;
+        status = 'updated';
+      } else {
+        next = { ...draft, id: randomUUID(), scope, revision: 1, state: 'active', createdAt: now, updatedAt: now, lastUsedAt: now, sources };
+        status = 'created';
+      }
+      if (existing?.trust === 'untrusted' || next.sources.some(item => item.trust === 'untrusted')) next.trust = 'untrusted';
+      this.db.query('DELETE FROM learning_candidates WHERE scope=? AND topic=?').run(scope, matchedTopic);
+      const event = this.#save(next, status);
+      return { status: 'applied', entry: next, event };
+    }).immediate();
+  }
+
+  pendingSkills(scope: string): PendingSkillCandidate[] {
+    scopeId(scope);
+    const rows = this.db.query('SELECT topic, chat_id, data FROM skill_candidates WHERE scope=?').all(scope) as { topic: string; chat_id: string; data: string }[];
+    const grouped = new Map<string, { chatIds: Set<string>; description?: string; updatedAt: number }>();
+    for (const row of rows) {
+      let parsed: { description?: unknown; capturedAt?: unknown } = {};
+      try { parsed = JSON.parse(row.data) as { description?: unknown; capturedAt?: unknown }; } catch { parsed = {}; }
+      const description = typeof parsed.description === 'string' && parsed.description.trim() ? parsed.description.trim() : undefined;
+      const capturedAt = typeof parsed.capturedAt === 'number' && Number.isFinite(parsed.capturedAt) ? parsed.capturedAt : 0;
+      const existing = grouped.get(row.topic);
+      if (!existing) {
+        grouped.set(row.topic, { chatIds: new Set([row.chat_id]), description, updatedAt: capturedAt });
+      } else {
+        existing.chatIds.add(row.chat_id);
+        if (capturedAt >= existing.updatedAt) {
+          existing.updatedAt = capturedAt;
+          if (description) existing.description = description;
+        } else if (!existing.description && description) {
+          existing.description = description;
+        }
+      }
+    }
+    return [...grouped.entries()]
+      .map(([candidateTopic, group]): PendingSkillCandidate => ({
+        topic: candidateTopic,
+        ...(group.description ? { description: group.description } : {}),
+        chatCount: group.chatIds.size,
+        updatedAt: group.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.topic.localeCompare(b.topic));
+  }
+
+  dismissCandidate(scope: string, kind: 'learning' | 'skill', candidateTopic: string): { dismissed: boolean } {
+    scopeId(scope);
+    if (kind !== 'learning' && kind !== 'skill') invalid('Candidate kind is invalid');
+    const rawKey = text(candidateTopic, 'Candidate topic', 200);
+    const table = kind === 'learning' ? 'learning_candidates' : 'skill_candidates';
+    return this.db.transaction(() => {
+      let result = this.db.query(`DELETE FROM ${table} WHERE scope=? AND topic=?`).run(scope, rawKey);
+      if (!result.changes) {
+        const normalized = kind === 'learning' ? topic(rawKey) : rawKey.trim().toLowerCase();
+        if (normalized && normalized !== rawKey) {
+          result = this.db.query(`DELETE FROM ${table} WHERE scope=? AND topic=?`).run(scope, normalized);
+        }
+      }
+      return { dismissed: result.changes > 0 };
+    }).immediate();
+  }
+
   mutate(scope: string, rawInput: unknown, source?: Source, options: { automatic?: boolean } = {}): MutationResult {
     scopeId(scope);
     if (source) this.#validateSource(source);
@@ -286,7 +449,7 @@ export class LearningStore {
     if (!queryTerms.length && !options.browse) return [];
     const recency = (entry: Entry) => entry.lastUsedAt ?? entry.updatedAt;
     return this.list(undefined, true).filter(entry => entry.kind === 'learning' && scopes.includes(entry.scope) && (entry.state === 'active' || (options.faded && entry.state === 'faded')) && (!options.learningKind || entry.learningKind === options.learningKind))
-      .map(entry => ({ entry, score: this.#score(`${entry.title} ${(entry.tags ?? []).join(' ')}`, queryTerms) }))
+      .map(entry => ({ entry, score: this.#scoreLearning(entry.title, entry.tags ?? [], queryTerms) }))
       .filter(item => !queryTerms.length || item.score > 0)
       .sort((a, b) => Number(b.entry.state === 'active') - Number(a.entry.state === 'active') || b.score - a.score || recency(b.entry) - recency(a.entry))
       .slice(0, options.limit ?? 8)
@@ -469,6 +632,7 @@ export class LearningStore {
     this.db.query('INSERT INTO revisions(entry_id,scope,revision,data) VALUES(?,?,?,?)').run(entry.id, entry.scope, entry.revision, JSON.stringify(revision));
     const event: LearningEvent = { id: randomUUID(), scope: entry.scope, entryId: entry.id, kind: entry.kind, status, title: entry.title, summary: `${status[0]!.toUpperCase()}${status.slice(1)} ${entry.kind}: ${entry.title}`, createdAt: entry.updatedAt, ...(source ? { source: structuredClone(source) } : {}) };
     this.db.query('INSERT INTO events(id,scope,data) VALUES(?,?,?)').run(event.id, event.scope, JSON.stringify(event));
+    this.db.query('DELETE FROM events WHERE scope=? AND rowid NOT IN (SELECT rowid FROM events WHERE scope=? ORDER BY rowid DESC LIMIT 500)').run(event.scope, event.scope);
     return event;
   }
 
@@ -490,7 +654,38 @@ export class LearningStore {
   }
 
   #score(value: string, queryTerms: string[]): number {
-    const haystack = new Set(words(value));
-    return queryTerms.filter(term => haystack.has(term)).length;
+    if (!queryTerms.length) return 0;
+    const tokens = words(value);
+    const tokenSet = new Set(tokens);
+    const stems = tokens.map(stem);
+    let total = 0;
+    for (const term of queryTerms) {
+      const match = matchWord(term, stem(term), tokenSet, tokens, stems);
+      if (match === 'exact') total += 1.2;
+      else if (match === 'fuzzy') total += 1;
+    }
+    return total;
+  }
+
+  #scoreLearning(title: string, tags: string[], queryTerms: string[]): number {
+    if (!queryTerms.length) return 0;
+    const titleTokens = words(title);
+    const titleSet = new Set(titleTokens);
+    const titleStems = titleTokens.map(stem);
+    const tagTokens = tags.length ? words(tags.join(' ')) : [];
+    const tagSet = new Set(tagTokens);
+    const tagStems = tagTokens.map(stem);
+    let total = 0;
+    for (const term of queryTerms) {
+      const termStem = stem(term);
+      const titleMatch = matchWord(term, termStem, titleSet, titleTokens, titleStems);
+      if (titleMatch === 'exact') { total += 3.2; continue; }
+      if (titleMatch === 'fuzzy') { total += 2.2; continue; }
+      if (!tagTokens.length) continue;
+      const tagMatch = matchWord(term, termStem, tagSet, tagTokens, tagStems);
+      if (tagMatch === 'exact') total += 1.2;
+      else if (tagMatch === 'fuzzy') total += 0.8;
+    }
+    return total;
   }
 }

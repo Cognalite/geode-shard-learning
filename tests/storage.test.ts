@@ -282,3 +282,91 @@ test('credentials are redacted in entries, revisions, events and replay requests
     expect(serialized).not.toContain('anothersecret');
   }
 });
+
+describe('lexical stem/prefix recall, pending candidates and retention', () => {
+  test('stem/prefix lexical recall matches inflections, ranks exact and title matches higher, and avoids short-token false positives', () => {
+    const { store } = fixture();
+    const exactTitle = create(store, { ...mistake, title: 'Test runner timeout', content: 'Increase timeout on CI.' });
+    const stemTitle = create(store, { ...mistake, title: 'Testing pipeline flake', content: 'Retry flaky browser tests.' });
+    const tagOnly = create(store, { ...fact, title: 'CI environment notes', content: 'Runs on Ubuntu.', tags: ['test'] });
+    const deployTitle = create(store, { ...mistake, title: 'Deploy rollback checklist', content: 'Check migrations before rollback.' });
+    const retryTitle = create(store, { ...mistake, title: 'Retry idempotency keys', content: 'Always reuse idempotency keys.' });
+    const categoryTitle = create(store, { ...fact, title: 'Category taxonomy rules', content: 'Use flat categories.' });
+    const goalTitle = create(store, { ...fact, title: 'Goal review cadence', content: 'Review monthly.' });
+
+    const testResults = store.learnings(['global'], 'test');
+    expect(testResults.map(item => item.id)).toEqual([exactTitle.id, stemTitle.id, tagOnly.id]);
+    expect(store.learnings(['global'], 'testing').map(item => item.id)).toEqual([stemTitle.id, exactTitle.id, tagOnly.id]);
+    expect(store.learnings(['global'], 'deployments').map(item => item.id)).toEqual([deployTitle.id]);
+    expect(store.learnings(['global'], 'retries').map(item => item.id)).toEqual([retryTitle.id]);
+
+    // Short tokens (<4 chars) must not prefix-match longer unrelated words.
+    expect(store.learnings(['global'], 'cat').some(item => item.id === categoryTitle.id)).toBe(false);
+    expect(store.learnings(['global'], 'go').some(item => item.id === goalTitle.id)).toBe(false);
+  });
+
+  test('pending learning candidates can be listed, approved into active mistakes, or dismissed; pending skills handle legacy and enriched rows', () => {
+    const { store } = fixture();
+    const lesson = { ...mistake, title: 'Lock file cleanup', content: 'Remove stale lock files after crashes.', tags: ['sqlite'] };
+    expect(auto(store, lesson, source('chat-a', 5, { trust: 'untrusted' })).status).toBe('candidate');
+    const pending = store.pendingLearningCandidates('global');
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ topic: 'lock file cleanup', title: 'Lock file cleanup', content: 'Remove stale lock files after crashes.', tags: ['sqlite'], chatCount: 1 });
+
+    const approved = store.approvePendingLearning('global', pending[0]!.topic);
+    expect(approved.status).toBe('applied');
+    expect(approved.entry).toMatchObject({ kind: 'learning', learningKind: 'mistake', state: 'active', trust: 'untrusted', title: 'Lock file cleanup' });
+    expect(approved.entry!.sources.map(item => item.chatId)).toEqual(['chat-a']);
+    expect(store.pendingLearningCandidates('global')).toEqual([]);
+    expect(store.events('global')[0]).toMatchObject({ entryId: approved.entry!.id, status: 'created' });
+
+    const second = { ...mistake, title: 'Temporary cache leak', content: 'Clear temp directory on exit.' };
+    expect(auto(store, second, source('chat-b')).status).toBe('candidate');
+    expect(store.pendingLearningCandidates('global')).toHaveLength(1);
+    expect(store.dismissCandidate('global', 'learning', 'temporary cache leak')).toEqual({ dismissed: true });
+    expect(store.pendingLearningCandidates('global')).toEqual([]);
+
+    // Skill candidates support both legacy { actionId } and enriched { actionId, description, capturedAt }.
+    store.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global', 'legacy-skill', 'chat-1', JSON.stringify({ actionId: 'a1' }));
+    store.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global', 'deploy-check', 'chat-1', JSON.stringify({ actionId: 'a2', description: 'Verify staging before release', capturedAt: initial + 10 }));
+    store.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global', 'deploy-check', 'chat-2', JSON.stringify({ actionId: 'a3', description: 'Verify staging and smoke tests', capturedAt: initial + 20 }));
+    expect(store.pendingSkills('global')).toEqual([
+      { topic: 'deploy-check', description: 'Verify staging and smoke tests', chatCount: 2, updatedAt: initial + 20 },
+      { topic: 'legacy-skill', chatCount: 1, updatedAt: 0 },
+    ]);
+    expect(store.dismissCandidate('global', 'skill', 'deploy-check')).toEqual({ dismissed: true });
+    expect(store.pendingSkills('global').map(item => item.topic)).toEqual(['legacy-skill']);
+  });
+
+  test('events prune to the newest 500 per scope without deleting entries, revisions, suppressions, or other scopes', () => {
+    const { store, advance } = fixture();
+    const other = store.mutate('project:keep', { operation: 'create', ...draft(fact), title: 'Other scope fact', content: 'Keep me.' }).entry!;
+    const entry = create(store, { ...fact, title: 'Counter', content: 'Version 1' }, source('chat-keep', 5));
+    let rev = entry.revision;
+    for (let i = 2; i <= 515; i++) {
+      advance(10);
+      rev = store.mutate('global', { operation: 'update', id: entry.id, expectedRevision: rev, content: `Version ${i}` }).entry!.revision;
+    }
+    expect(store.events('global')).toHaveLength(500);
+    expect(store.events('project:keep')).toHaveLength(1);
+    expect(store.revisions(entry.id, 'global')).toHaveLength(515);
+    expect(store.get(other.id, 'project:keep')?.state).toBe('active');
+    expect(store.get(entry.id, 'global')?.content).toBe('Version 515');
+  });
+
+  test('existing 3.0.1 learning-v3.sqlite opens cleanly with all entries, revisions and settings preserved', () => {
+    const { store, directory } = fixture();
+    const saved = create(store, { ...fact, title: 'Existing 3.0.1 fact', content: 'Preserved without migration.' });
+    store.setSettings({ selfImprovement: false, personalization: true });
+    store.db.query('INSERT INTO skill_candidates(scope,topic,chat_id,data) VALUES(?,?,?,?)').run('global', 'old-candidate', 'chat-old', JSON.stringify({ actionId: 'act-1' }));
+    store.close();
+
+    const reopened = new LearningStore(directory);
+    try {
+      expect(reopened.get(saved.id)).toMatchObject({ title: 'Existing 3.0.1 fact', content: 'Preserved without migration.', state: 'active' });
+      expect(reopened.revisions(saved.id, 'global')).toHaveLength(1);
+      expect(reopened.settings()).toEqual({ selfImprovement: { enabled: false }, personalization: { enabled: true } });
+      expect(reopened.pendingSkills('global')).toEqual([{ topic: 'old-candidate', chatCount: 1, updatedAt: 0 }]);
+    } finally { reopened.close(); }
+  });
+});

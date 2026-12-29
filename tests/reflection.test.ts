@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monotonicNow } from '@geode/shard-sdk/server';
 import type { ChatViewMessage, LifecycleEvent, ModelGenerateOptions, ModelReply, PublicChat, ShardContext } from '@geode/shard-sdk/server';
-import { Reflection } from '../src/reflection';
+import { extractReflectionJson, Reflection } from '../src/reflection';
 import { LearnedSkills } from '../src/skills';
 import { LearningStore } from '../src/storage';
 
@@ -46,11 +46,13 @@ function fixture(initialActions: Action[] = [], clock: { now?: () => number; mon
     service: async (_service:string, _operation:string, _args:Record<string, unknown>):Promise<unknown> => [] };
   const requests: ModelGenerateOptions[] = [];
   const listeners: (() => void)[] = [];
+  const logs: { level: string; summary: string; data?: Record<string, unknown> }[] = [];
   const context = {
     check: false, settings: { selection }, storage: { path: directory },
     chats: { get: async () => { if (state.getError) throw state.getError; return { chat, messages: state.messages }; }, list: async () => [{ ...chat, selection }] },
     model: { generate: async (request: ModelGenerateOptions) => { requests.push(request); return state.generate(request); } },
-    services: { call: async (service:string, operation:string, args:Record<string, unknown>) => state.service(service,operation,args) }, activity: { log: async () => {} },
+    services: { call: async (service:string, operation:string, args:Record<string, unknown>) => state.service(service,operation,args) },
+    activity: { log: async (level: string, summary: string, data?: Record<string, unknown>) => { logs.push({ level, summary, data }); } },
     ui: { emit: async () => { for (const notify of listeners.splice(0)) notify(); } },
   } as unknown as ShardContext;
   const reflection = new Reflection(context, store, skills);
@@ -68,7 +70,7 @@ function fixture(initialActions: Action[] = [], clock: { now?: () => number; mon
     state.generate = async () => { entered.resolve(); return response.promise; };
     return { entered: entered.promise, release: (actions: Action[]) => response.resolve({ text: JSON.stringify({ actions }) }) };
   }
-  return { store, skills, reflection, state, chat, requests, event, capture, settled, pause };
+  return { store, skills, reflection, state, chat, requests, logs, event, capture, settled, pause };
 }
 
 describe('background reflection boundaries', () => {
@@ -376,5 +378,89 @@ describe('personalization trust and skill moderation', () => {
     expect(f.skills.list()).toHaveLength(8);
     expect(f.skills.inspect(target).instructions).toContain('inspect its output');
     expect(f.store.db.query('SELECT * FROM skill_candidates').all()).toEqual([]);
+  });
+
+  test('process_wait failing then passing establishes verifiedFix; retired browser_run does not', async () => {
+    const lessonAction = { type: 'entry', input: { operation: 'create', kind: 'learning', learningKind: 'mistake', title: 'Long test suite cleanup', content: 'Wait for background server teardown before running integration tests.', confidence: 'verified' } };
+    const f = fixture([lessonAction]);
+    f.state.messages = [
+      message(2, 'user', 'Run the integration suite and fix any failures.'),
+      message(3, 'assistant', 'Waiting on first run.', { calls: [{ id: 'pw-1', name: 'process_wait', arguments: { id: 'proc-1' } }] }),
+      message(4, 'tool', '', { results: [{ callId: 'pw-1', text: '{"status":"exited","exitCode":1}', status: 'complete' }] }),
+      message(5, 'assistant', 'Waiting on fixed run.', { calls: [{ id: 'pw-2', name: 'process_wait', arguments: { id: 'proc-2' } }] }),
+      message(6, 'tool', '', { results: [{ callId: 'pw-2', text: '{"status":"exited","exitCode":0}', status: 'complete' }] }),
+    ];
+    await f.capture(); await f.settled();
+    expect(f.reflection.jobs()[0]!.source.verifiedFix).toEqual({ failureMessageId: 'message-4', fixMessageId: 'message-6' });
+    expect(f.store.list()[0]).toMatchObject({ kind: 'learning', learningKind: 'mistake', title: 'Long test suite cleanup' });
+
+    const retired = fixture([lessonAction]);
+    retired.state.messages = [
+      ...workMessages('{"status":"exited","exitCode":1}'),
+      message(5, 'assistant', 'Check in retired browser_run.', { calls: [{ id: 'br-1', name: 'browser_run', arguments: {} }] }),
+      message(6, 'tool', '', { results: [{ callId: 'br-1', text: 'ok', status: 'complete' }] }),
+    ];
+    await retired.capture(); await retired.settled();
+    expect(retired.reflection.jobs()[0]!.source.verifiedFix).toBeUndefined();
+    expect(retired.store.list()).toEqual([]);
+  });
+
+  test('extractReflectionJson tolerates brief prose around fenced or bare JSON and enforces action cap', async () => {
+    expect(extractReflectionJson('Here are the durable takeaways:\n```json\n{"actions":[{"type":"docs-gap","input":{"title":"T","content":"C"}}]}\n```\nDone.')).toEqual({
+      actions: [{ type: 'docs-gap', input: { title: 'T', content: 'C' } }],
+    });
+    expect(extractReflectionJson('After reviewing the chat: {"actions":[]} — nothing to save.')).toEqual({ actions: [] });
+    expect(() => extractReflectionJson(JSON.stringify({ actions: Array(13).fill({ type: 'unknown' }) }))).toThrow('at most 12 actions');
+
+    const f = fixture();
+    f.state.generate = async () => ({ text: `Sure, here is the reflection output:\n\`\`\`json\n${JSON.stringify({ actions: [remember()] })}\n\`\`\`\nHope that helps!` });
+    await f.capture(); await f.settled();
+    expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1 });
+    expect(f.store.list()).toHaveLength(1);
+  });
+
+  test('unavailable model override falls back once to originating task model with a warning log', async () => {
+    const f = fixture([remember()]);
+    f.store.setSettings({ selfImprovement: { enabled: true, selection: { provider: 'removed-provider', model: 'removed-model' } } });
+    f.state.generate = async (request) => {
+      if (request.selection?.provider === 'removed-provider') throw new Error('Provider removed-provider is not configured');
+      return { text: JSON.stringify({ actions: [remember()] }) };
+    };
+    await f.capture(); await f.settled();
+    expect(f.requests.map(req => req.selection)).toEqual([
+      { provider: 'removed-provider', model: 'removed-model' },
+      selection,
+    ]);
+    expect(f.reflection.jobs()[0]).toMatchObject({ status: 'completed', applied: 1, selection });
+    expect(f.logs.some(log => log.level === 'warn' && /fallback|retrying|unavailable/i.test(log.summary))).toBe(true);
+    expect(f.store.list()).toHaveLength(1);
+  });
+
+  test('skill candidates store description and capturedAt metadata; settled reflection jobs prune to newest 100 while preserving queued jobs', async () => {
+    const f = fixture([skill()]);
+    await f.capture(); await f.settled();
+    const pending = f.store.pendingSkills('global');
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ topic: 'reusable-procedure', description: 'A demonstrated procedure', chatCount: 1 });
+    expect(pending[0]!.updatedAt).toBeGreaterThan(0);
+
+    // Seed 105 settled jobs plus 2 queued jobs, then settle one more to trigger pruning.
+    const insert = f.store.db.query('INSERT INTO reflection_jobs(id,value) VALUES(?,?)');
+    for (let i = 0; i < 105; i++) {
+      insert.run(`settled-${i}`, JSON.stringify({ id: `settled-${i}`, feature: 'selfImprovement', scope: 'global', chatId: 'chat-x', rootChatId: 'chat-x', selection, source: { chatId: 'chat-x', through: 1, capturedAt: at + i }, outcome: 'completed', status: i % 2 === 0 ? 'completed' : 'failed', next: 0, applied: 0, skipped: [], updatedAt: at + i }));
+    }
+    insert.run('queued-keep-1', JSON.stringify({ id: 'queued-keep-1', feature: 'selfImprovement', scope: 'global', chatId: 'chat-q', rootChatId: 'chat-q', selection, source: { chatId: 'chat-q', through: 1, capturedAt: at }, outcome: 'completed', status: 'queued', next: 0, applied: 0, skipped: [] }));
+    insert.run('running-keep-1', JSON.stringify({ id: 'running-keep-1', feature: 'selfImprovement', scope: 'global', chatId: 'chat-r', rootChatId: 'chat-r', selection, source: { chatId: 'chat-r', through: 1, capturedAt: at }, outcome: 'completed', status: 'running', next: 0, applied: 0, skipped: [] }));
+    // Trigger save on a settled job directly via cancel on a queued job for chat-cancel.
+    insert.run('queued-cancel', JSON.stringify({ id: 'queued-cancel', feature: 'selfImprovement', scope: 'global', chatId: 'chat-cancel', rootChatId: 'chat-cancel', selection, source: { chatId: 'chat-cancel', through: 1, capturedAt: at + 500 }, outcome: 'completed', status: 'queued', next: 0, applied: 0, skipped: [] }));
+    f.reflection.cancel('chat-cancel');
+
+    const jobs = f.reflection.jobs();
+    const settledJobs = jobs.filter(job => job.status === 'completed' || job.status === 'failed');
+    const activeJobs = jobs.filter(job => job.status === 'queued' || job.status === 'running');
+    expect(settledJobs).toHaveLength(100);
+    expect(activeJobs.map(job => job.id)).toEqual(['queued-keep-1', 'running-keep-1']);
+    expect(settledJobs.some(job => job.id === 'queued-cancel')).toBe(true);
+    expect(settledJobs.some(job => job.id === 'settled-0')).toBe(false);
   });
 });
