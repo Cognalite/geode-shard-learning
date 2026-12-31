@@ -2,10 +2,12 @@ import type { ChatViewMessage, LifecycleChat, PublicChat } from '@geode/shard-sd
 export const scopeOf = (chat: {id?: string;projectId?: unknown}) => typeof chat.projectId==='string' && chat.projectId ? `project:${chat.projectId}` : 'global';
 export const scopesOf = (scope: string) => scope === 'global' ? ['global'] : ['global', scope];
 export const excluded = (chat: {id?:string;hidden?:boolean;checkChat?:unknown}) => !!(chat.hidden || chat.checkChat);
+const PLEASANTRY_OR_TRIVIAL_RE = /^(?:(?:hi|hello|hey|yo|sup|thanks|thank you|thank you very much|thanks a lot|ok|okay|yep|yes|yeah|no|nope|sure|got it|understood|you're welcome|you’re welcome|good morning|good afternoon|good evening|good night|bye|goodbye|test|testing|ping|pong|how are you|who are you|what are you|are you there|can you hear me|(?:what|which)\s+model(?:\s+(?:are\s+you|r\s*u|ru|is\s+this|am\s+i\s+(?:using|on)))?)(?=[\s.,!?]|$)[\s.,!?]*)+$/i;
+
 export function onlyPleasantries(messages: ChatViewMessage[]): boolean {
   const users = messages.filter(message => message.role === 'user');
   return users.length > 0 && !messages.some(message => message.calls?.length || message.results?.length)
-    && users.every(message => !message.attachments.length && /^(?:(?:hi|hello|hey|thanks|thank you|thank you very much|thanks a lot|ok|okay|yep|yes|yeah|no|nope|sure|got it|understood|you're welcome|you’re welcome|good morning|good afternoon|good evening|good night|bye|goodbye)(?=[\s.,!?]|$)[\s.,!?]*)+$/i.test(message.text.trim()));
+    && users.every(message => !message.attachments.length && PLEASANTRY_OR_TRIVIAL_RE.test(message.text.trim()));
 }
 export function redact(text: string): string {
   return text.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')

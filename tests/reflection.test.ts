@@ -99,6 +99,9 @@ describe('background reflection boundaries', () => {
     const greeting = fixture();
     greeting.state.messages = [message(2, 'user', 'Thanks!'), message(3, 'assistant', 'You are welcome.')];
     await greeting.capture(); expect(greeting.reflection.jobs()).toEqual([]); expect(greeting.requests).toEqual([]);
+    greeting.state.messages = [message(2, 'user', 'hi'), message(3, 'assistant', 'Hi!'), message(4, 'user', 'what model ru'), message(5, 'assistant', 'Claude.')];
+    await greeting.capture(greeting.event('completed', { runId: 'run-meta' }));
+    expect(greeting.reflection.jobs()).toEqual([]); expect(greeting.requests).toEqual([]);
     greeting.state.messages = [message(2, 'user', "I'm Malaysian, INFJ.")];
     greeting.chat.shardRequest = { id: 'visible-fixture', revision: 'fixture-commit' };
     await greeting.capture(greeting.event('completed', { runId: 'run-fact' })); await greeting.settled();
