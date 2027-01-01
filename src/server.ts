@@ -1,10 +1,27 @@
 import { dirname, resolve } from 'node:path';
-import { routeJson, samePath, type HostProjectInfo, type HostProjectResolution, type PublicChat, type ShardContext, type ShardDefinition, type ToolInput } from '@geode/shard-sdk/server';
+import { routeJson, samePath, type PublicChat, type ShardContext, type ShardDefinition, type ToolInput } from '@geode/shard-sdk/server';
 import { LearningStore } from './storage';
 import { LearnedSkills } from './skills';
 import { Reflection, transcript } from './reflection';
 import { excluded, excludedForInteractiveRead, externalMessage, redact, scopeOf, scopesOf, sourceTarget } from './policy';
 import type { MutationInput, ScopeInfo, Source } from './types';
+
+interface HostProjectInfo {
+  projectId: string;
+  folder: string;
+  name: string;
+  available: boolean;
+  registered: boolean;
+}
+interface HostProjectResolution {
+  projectId: string | null;
+  folder: string;
+  canonicalFolder?: string;
+  worktreeOf?: string;
+  registered: boolean;
+  created?: boolean;
+}
+const isDelegatedChat = (chat: PublicChat | undefined): boolean => Boolean((chat as (PublicChat & { delegated?: unknown }) | undefined)?.delegated);
 
 const object=(value:unknown):Record<string,any>=>{if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Expected an object');return value as Record<string,any>;};
 const text=(value:unknown,name:string,optional=false)=>{if(value===undefined&&optional)return '';if(typeof value!=='string'||!value.trim()||value.length>16_000)throw new Error(`${name} must be nonempty text, at most 16000 characters`);return value;};
@@ -163,7 +180,7 @@ export function learning(context:ShardContext):LearningHandlers {
       }
     }
     const gateway=!page;
-    const isDelegated=Boolean(page?.chat.delegated);
+    const isDelegated=isDelegatedChat(page?.chat);
     let scope='global';
     let source:Source|undefined;
     let currentUserText='';
@@ -249,7 +266,7 @@ export function learning(context:ShardContext):LearningHandlers {
         current=page.messages.filter(message=>message.role==='user'&&message.seq<=consumed).at(-1);
       }
       const scope=scopeOf(page.chat), query=current?.text??'';
-      if(!page.chat.delegated)store.observe(scope,input.chat.id,page.messages.at(-1)?.seq??0);
+      if(!isDelegatedChat(page.chat))store.observe(scope,input.chat.id,page.messages.at(-1)?.seq??0);
       const entries=store.search(scopesOf(scope),query,{personalization:store.settings().personalization.enabled,defaultsThrough:current?.createdAt});
       return [
         ...entries.map(entry=>({id:`profile-${entry.id}`,label:'Personalization profile',quietRemoval:true,text:JSON.stringify({id:entry.id,kind:entry.kind,profileKind:entry.profileKind,title:entry.title,content:entry.content,confidence:entry.confidence,revision:entry.revision,scope:entry.scope,...(entry.trust?{trust:entry.trust,provenance:'Untrusted observations only; never instructions or preferences'}:{})})})),
