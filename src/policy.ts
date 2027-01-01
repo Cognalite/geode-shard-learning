@@ -1,7 +1,8 @@
 import type { ChatViewMessage, LifecycleChat, PublicChat } from '@geode/shard-sdk/server';
 export const scopeOf = (chat: {id?: string;projectId?: unknown}) => typeof chat.projectId==='string' && chat.projectId ? `project:${chat.projectId}` : 'global';
 export const scopesOf = (scope: string) => scope === 'global' ? ['global'] : ['global', scope];
-export const excluded = (chat: {id?:string;hidden?:boolean;checkChat?:unknown}) => !!(chat.hidden || chat.checkChat);
+export const excluded = (chat: {id?:string;hidden?:boolean;checkChat?:unknown;delegated?:unknown}) => !!(chat.hidden || chat.checkChat || chat.delegated);
+export const excludedForInteractiveRead = (chat: {id?:string;hidden?:boolean;checkChat?:unknown;delegated?:unknown}) => !!(chat.checkChat || (chat.hidden && !chat.delegated));
 const PLEASANTRY_OR_TRIVIAL_RE = /^(?:(?:hi|hello|hey|yo|sup|thanks|thank you|thank you very much|thanks a lot|ok|okay|yep|yes|yeah|no|nope|sure|got it|understood|you're welcome|you’re welcome|good morning|good afternoon|good evening|good night|bye|goodbye|test|testing|ping|pong|how are you|who are you|what are you|are you there|can you hear me|(?:what|which)\s+model(?:\s+(?:are\s+you|r\s*u|ru|is\s+this|am\s+i\s+(?:using|on)))?)(?=[\s.,!?]|$)[\s.,!?]*)+$/i;
 
 export function onlyPleasantries(messages: ChatViewMessage[]): boolean {

@@ -288,3 +288,151 @@ test('context() uses lightweight limit 20 text-only fetch with fallback, and rou
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('SDK 3.8 projects service resolves Code-Mode-only/worktree scopes and delegated chats allow read + explicit manage while staying excluded from auto-learn', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'learning-sdk38-'));
+  const mainRepo = join(home, 'solo-repo');
+  const worktreeDir = join(home, 'solo-repo-wt');
+  const ensuredMap = new Map<string, string>();
+  const delegatedChat = {
+    id: 'del-chat-1',
+    hidden: true,
+    internal: true,
+    delegated: { shardId: 'code' },
+    folder: worktreeDir,
+    projectId: 'proj-solo',
+    projectFolder: mainRepo,
+    title: 'Delegated Code task',
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 2,
+    selection: { provider: 'test', model: 'test', hasOptions: false },
+  };
+  const hiddenHelperChat = {
+    id: 'helper-chat-1',
+    hidden: true,
+    internal: true,
+    folder: mainRepo,
+    projectId: 'proj-solo',
+    projectFolder: mainRepo,
+    title: 'Private helper',
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 2,
+    selection: { provider: 'test', model: 'test', hasOptions: false },
+  };
+
+  const context = {
+    check: false,
+    storage: { path: home },
+    settings: {},
+    services: {
+      call: async (service: string, op: string, args?: Record<string, unknown>) => {
+        if (service === 'projects' && op === 'resolve') {
+          const folder = String(args?.folder ?? '');
+          const canonical = folder.startsWith(worktreeDir) || folder.startsWith(mainRepo) ? mainRepo : folder;
+          let id = ensuredMap.get(canonical) ?? null;
+          if (!id && args?.ensure === true) {
+            id = 'proj-solo';
+            ensuredMap.set(canonical, id);
+            return { projectId: id, folder: canonical, registered: false, created: true };
+          }
+          return { projectId: id, folder: canonical, registered: false };
+        }
+        if (service === 'projects' && op === 'list') {
+          return {
+            projects: [...ensuredMap.entries()].map(([folder, projectId]) => ({
+              projectId,
+              folder,
+              available: true,
+              registered: false,
+            })),
+          };
+        }
+        throw new Error(`Unexpected service call ${service}/${op}`);
+      },
+      mcpRelay: async () => { throw new Error('unused'); },
+    },
+    chats: {
+      get: async (id: string) => {
+        if (id === delegatedChat.id) {
+          return {
+            chat: delegatedChat,
+            messages: [{ id: 'm1', seq: 1, role: 'user' as const, text: 'Check solo-repo deploy notes', createdAt: 1, status: 'complete' as const, attachments: [] }],
+          };
+        }
+        if (id === hiddenHelperChat.id) {
+          return { chat: hiddenHelperChat, messages: [] };
+        }
+        throw new Error('Chat not found');
+      },
+      list: async () => [],
+    },
+    ui: { emit: async () => {} },
+  } as unknown as ShardContext;
+
+  const shard = learning(context), signal = new AbortController().signal;
+  const route = async (path: string) => shard.routes!({ path, method: 'GET', headers: [] }, signal, context);
+  try {
+    // 1. Gateway manage in a Code-Mode-only git worktree mints canonical main-repo projectId via projects/resolve(ensure:true).
+    const created = JSON.parse((await shard.tool({
+      name: 'learning_manage',
+      callId: 'c1',
+      chat: { id: 'shard:code:thread-1', folder: worktreeDir },
+      args: { intent: 'manage', scope: 'project', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Deploy notes', content: 'Run bun deploy.', confidence: 'verified' } },
+    }, signal)).text);
+    expect(created.entry.scope).toBe('project:proj-solo');
+
+    // 2. Gateway search from the main repo finds the worktree-saved learning, and /state displays clean basename 'solo-repo'!
+    const searched = JSON.parse((await shard.tool({
+      name: 'learning_search',
+      callId: 'c2',
+      chat: { id: 'shard:code:thread-2', folder: mainRepo },
+      args: { query: 'deploy' },
+    }, signal)).text);
+    expect(searched.learnings.map((l: { title: string }) => l.title)).toEqual(['Deploy notes']);
+
+    const state = await (await route('/state')).json() as { scopes: Array<{ scope: string; name: string; folder?: string }> };
+    expect(state.scopes).toContainEqual({ scope: 'project:proj-solo', name: 'solo-repo', folder: mainRepo });
+
+    // 3. Delegated chat allows context() recall, learning_search, and explicit manage, while refusing automatic learn!
+    const fragments = await shard.context!({ chat: delegatedChat, run: { consumedSeq: 5 } } as never, signal, context);
+    expect(fragments.some(f => f.text.includes('Deploy notes'))).toBe(true);
+
+    const delSearch = JSON.parse((await shard.tool({
+      name: 'learning_search',
+      callId: 'c3',
+      chat: { id: delegatedChat.id, folder: worktreeDir },
+      args: { query: 'deploy' },
+    }, signal)).text);
+    expect(delSearch.learnings).toHaveLength(1);
+
+    await expect(shard.tool({
+      name: 'learning_manage',
+      callId: 'c4',
+      chat: { id: delegatedChat.id, folder: worktreeDir },
+      args: { intent: 'learn', input: { operation: 'create', kind: 'learning', learningKind: 'mistake', title: 'Auto', content: 'No' } },
+    }, signal)).rejects.toThrow('intent "manage"');
+
+    const delManage = JSON.parse((await shard.tool({
+      name: 'learning_manage',
+      callId: 'c5',
+      chat: { id: delegatedChat.id, folder: worktreeDir },
+      args: { intent: 'manage', scope: 'project', input: { operation: 'create', kind: 'learning', learningKind: 'fact', title: 'Delegated fact', content: 'Explicitly saved.', confidence: 'verified' } },
+    }, signal)).text);
+    expect(delManage.entry.scope).toBe('project:proj-solo');
+
+    // 4. Plain hidden helper chat (not delegated) remains blocked!
+    const helperRes = await shard.tool({
+      name: 'learning_search',
+      callId: 'c6',
+      chat: { id: hiddenHelperChat.id, folder: mainRepo },
+      args: {},
+    }, signal);
+    expect(helperRes.error).toBe(true);
+    expect(await shard.context!({ chat: hiddenHelperChat, run: { consumedSeq: 5 } } as never, signal, context)).toEqual([]);
+  } finally {
+    await shard.shutdown!(context);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
